@@ -1,0 +1,530 @@
+import asyncio
+import json
+import shutil
+from contextlib import asynccontextmanager
+
+import websockets
+from rich.text import Text
+from textual.widgets import Button, Collapsible, Input, OptionList, Static
+
+from codeling.agent import Model
+from codeling.app import CodelingApp, EditorScreen, NameScreen, ProposalScreen, SettingsScreen, Slider
+from codeling.daemon import Daemon
+
+
+class Script:
+    """Model that replies with edit_range calls from a list, one per model call (the last one repeats)."""
+    def __init__(self, *new_texts, name="edit_range"):
+        self.new_texts, self.n, self.name, self.tools = new_texts, 0, name, None
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.tools = {t["function"]["name"] for t in tools}
+        new = self.new_texts[min(self.n, len(self.new_texts) - 1)]
+        self.n += 1
+        return {"content": "", "tool_calls": [{"id": str(self.n), "function": {"name": self.name, "arguments": {"new_text": new}}}]}
+
+
+class Hang:
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        await asyncio.sleep(60)
+
+
+class Thinker:
+    """Thinks (streaming) until the user forces output; then, with thinking off, gives up quietly."""
+    def __init__(self):
+        self.calls = []
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.calls.append((think, messages[-1]["content"][:20]))
+        if think:
+            for _ in range(200):
+                await asyncio.sleep(0.05)
+                if await on_delta("thinking", "hmm "):  # the daemon says: the user wants output now
+                    return {"content": "", "reasoning_content": "hmm", "_finish": "thinking_limit"}
+        return {"content": "nope"}
+
+
+class Rec:
+    """Records which tools it was offered and never calls one."""
+    tools = think = None
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.tools, self.think = {t["function"]["name"] for t in tools}, think
+        return {"content": "nope"}
+
+
+DEF = "def save_contact(name, phone, email=None):\n"
+DOC = lambda s: f'    """{s}"""\n'
+LOAD = "    cs = load_contacts()\n"
+
+
+@asynccontextmanager
+async def running(tmp_path, model, size=(140, 50)):
+    root = tmp_path / "proj"
+    shutil.copytree("sample_project", root)
+    d = Daemon(root, model)
+    async with websockets.serve(d.serve, "localhost", 0) as srv:
+        app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json")
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause(1)
+            yield app, pilot, root, d
+
+
+async def wait(pilot, cond, secs=15):
+    for _ in range(int(secs * 10)):
+        if cond():
+            return
+        await pilot.pause(0.1)
+    raise AssertionError("timed out waiting")
+
+
+async def open_file(app, pilot):
+    app.query_one("#files", OptionList).focus()
+    await pilot.press("down", "enter")
+    await wait(pilot, lambda: app.main.path)
+
+
+async def highlight_save_contact(app, pilot):  # lines 16-17 of the sample
+    for _ in range(15):
+        await pilot.press("down")
+    await pilot.press("shift+down")
+    assert app.main.ed.sel() == (15, 16)
+
+
+async def prompt(app, pilot, text="docstring"):
+    await pilot.press("enter")  # Enter in normal mode jumps to the prompt
+    assert app.focused.id == "prompt"
+    await pilot.press(*text, "enter")
+
+
+def read(root):
+    return (root / "contacts.py").read_text()
+
+
+async def test_edit_flow_approve_saves(tmp_path):
+    async with running(tmp_path, Script(DEF + DOC("Add or update.") + LOAD)) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await highlight_save_contact(app, pilot)
+        await prompt(app, pilot)
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await pilot.click("#approve")
+        await wait(pilot, lambda: '"""Add or update."""' in read(root))
+        await wait(pilot, lambda: not app.main.ed.modified)
+        assert app.main.lock == (15, 17)  # the lock grew by the inserted line
+
+
+async def test_scroll_wheel_and_drag(tmp_path):
+    async with running(tmp_path, Rec(), size=(100, 30)) as (app, pilot, root, d):
+        (root / "contacts.py").write_text("".join(f"x{i} = {i}\n" for i in range(1, 121)))
+        await open_file(app, pilot)
+        wrap = app.main.query_one("#codewrap")
+        for _ in range(60):  # cursor goes far below the view -> the view follows
+            await pilot.press("down")
+        await pilot.pause(0.3)
+        assert app.main.ed.row == 60 and wrap.scroll_offset.y > 0
+        y0 = wrap.scroll_offset.y
+        wrap.scroll_up(animate=False)  # what the wheel does
+        await pilot.pause(0.2)
+        assert wrap.scroll_offset.y < y0
+        wrap.scroll_to(y=0, animate=False)
+        await pilot.pause(0.2)
+        await pilot.mouse_down("#code", offset=(8, 3))
+        await pilot.hover("#code", offset=(8, 7))
+        await pilot.mouse_up("#code", offset=(8, 7))
+        assert (app.main.ed.anchor, app.main.ed.row) == (3, 7)
+
+
+async def test_live_dropdown(tmp_path):
+    async with running(tmp_path, Rec(), size=(100, 30)) as (app, pilot, root, d):
+        await app.main.start_live()
+        c = app.main.live
+        assert c.collapsed
+        app.main.live_append("thinking", "step one ")
+        app.main.live_append("tool", "edit_range ")
+        app.main.tick()
+        assert "model is working" in str(c.title)
+        c.collapsed = False
+        await pilot.pause(0.2)
+        assert str(app.main.live_text) == "step one edit_range "
+        app.main.end_live()
+        assert "model output (20 chars" in str(c.title) and app.main.live is None
+
+
+async def test_stop_button_and_key(tmp_path):
+    async with running(tmp_path, Hang()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: d.tasks)
+        assert app.main.query_one("#stop").display  # Stop only shows while the model works
+        await pilot.click("#stop")
+        await wait(pilot, lambda: app.main.busy_since is None)
+        assert "stopped" in str(app.main.query_one(Collapsible).title) and not app.main.query_one("#stop").display
+        await prompt(app, pilot, "again")  # and F6 does the same
+        await wait(pilot, lambda: d.tasks)
+        await pilot.press("f6")
+        await wait(pilot, lambda: app.main.busy_since is None and not d.tasks)
+
+
+async def test_force_output_button_and_key_cut_thinking_short(tmp_path):
+    m = Thinker()
+    async with running(tmp_path, m) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: d.tasks and app.main.live_text.plain.count("hmm") > 1)
+        assert app.main.query_one("#force").display  # only shown while the model works
+        await pilot.click("#force")
+        await wait(pilot, lambda: app.main.busy_since is None)
+        assert [c[0] for c in m.calls] == [1024, False]  # forced: the next call has thinking off ...
+        assert "Your notes so far" in m.calls[1][1] and not app.main.query_one("#force").display  # ... and gets the model's notes
+        await prompt(app, pilot, "again")  # F8 does the same
+        await wait(pilot, lambda: d.tasks and app.main.live_text.plain.count("hmm") > 1)
+        await pilot.press("f8")
+        await wait(pilot, lambda: app.main.busy_since is None and not d.tasks)
+        assert [c[0] for c in m.calls] == [1024, False, 1024, False]
+
+
+async def test_tweak_is_an_editor_and_tweaks_nest(tmp_path):
+    first = DEF + DOC("First.") + LOAD
+    async with running(tmp_path, Script(first, DOC("Second."))) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await highlight_save_contact(app, pilot)
+        await prompt(app, pilot)
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await pilot.click("#tweak_btn")
+        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
+        sub = app.screen.query_one("EditorPane")
+        assert sub.ed.window == (15, 17) and sub.ed.row == 15  # limited to the three proposed lines
+        # a hand edit with Vim keys: append a comment to the def line
+        await pilot.press("A", "space", "#", "h", "i", "escape")
+        assert sub.ed.lines[15].endswith(" #hi") and sub.ed.mode == "normal"
+        # a sub-prompt: highlight the docstring line and ask the model about just that
+        await pilot.press("j")
+        assert sub.ed.sel() == (16, 16)
+        await prompt_in(sub, pilot, "again")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))  # a nested proposal, on top of the editor
+        await pilot.click("#approve")  # approving here only changes the tweak view
+        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
+        assert '"""Second."""' in sub.ed.lines[16] and not "Second" in read(root)
+        await pilot.click("#use")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        assert "tweaked" in str(app.screen.query_one("#head").render())
+        await pilot.click("#approve")
+        await wait(pilot, lambda: '"""Second."""' in read(root))
+        assert "def save_contact(name, phone, email=None): #hi" in read(root)
+
+
+async def prompt_in(pane, pilot, text):
+    await pilot.press("enter")
+    await pilot.press(*text, "enter")
+
+
+async def test_malformed_after_two_failures_can_be_fixed_by_tweak(tmp_path):
+    async with running(tmp_path, Script("def save_contact(:\n")) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        for _ in range(15):
+            await pilot.press("down")
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen), secs=30)
+        assert d.model.n == 2  # two attempts, then the draft is handed over
+        assert app.screen.query_one("#approve", Button).disabled
+        assert "MALFORMED" in str(app.screen.query_one("#warn").render())
+        await pilot.click("#tweak_btn")
+        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
+        sub = app.screen.query_one("EditorPane")
+        await pilot.press("c", *"def save_contact(name):", "escape")  # c replaces the line, then type the fix
+        assert sub.ed.lines[15] == "def save_contact(name):"
+        await pilot.click("#use")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        assert not app.screen.query_one("#approve", Button).disabled  # it compiles now, so it can be approved
+        await pilot.click("#approve")
+        await wait(pilot, lambda: "def save_contact(name):" in read(root))
+
+
+class FakeClip:
+    """Stands in for the system clipboard so tests never touch the real one."""
+    def __init__(self, text=""):
+        self.text, self.works = text, True
+
+    def copy(self, t):
+        self.text = t
+        return self.works
+
+    def paste(self):
+        return self.text if self.works else None
+
+
+async def test_vim_keys_save_and_system_clipboard(tmp_path, monkeypatch):
+    fake = FakeClip("")
+    monkeypatch.setattr("codeling.app.clip", fake)
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        ed = app.main.ed
+        await pilot.press("j", "j", "j", "shift+down", "y")  # lines 4-5 of the sample are both blank
+        assert app.register == ["", ""] and fake.text == "\n\n"  # y wrote to the system clipboard, as whole lines
+        fake.text = "alpha\nbeta\n"  # something copied in another program
+        await pilot.press("p")  # p pastes the SYSTEM clipboard below the highlight
+        assert ed.lines[5:7] == ["alpha", "beta"] and ed.modified and "[modified]" in str(app.main.query_one("#vstatus").render())
+        fake.text = "top"
+        await pilot.press("P")  # P pastes above
+        assert ed.lines[ed.row] == "top"
+        fake.works = False  # no clipboard tool: p falls back to the in-app register (it mirrors the last clipboard text used)
+        await pilot.press("p")
+        assert ed.lines[ed.row] == "top" and app.register == ["top"]
+        await pilot.press("d")  # d deletes and does not touch the register or the clipboard
+        assert app.register == ["top"] and fake.text == "top"
+        await pilot.press("i", "tab", "x", "escape")  # Tab inserts spaces while in insert mode
+        assert "    x" in "".join(ed.lines)
+        await pilot.press("ctrl+s")  # Ctrl+S still works from the editor
+        await wait(pilot, lambda: not ed.modified)
+        assert "    x" in read(root)
+        await pilot.press("f2", "f5")  # F2 / F5 are not swallowed by the editor
+        assert app.main.mode == "highlight" and app.main.edit == "insert"
+
+
+async def test_edit_mode_button_and_history(tmp_path):
+    rec = Rec()
+    async with running(tmp_path, rec) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await pilot.click("#editmode")  # replace -> insert
+        assert app.main.edit == "insert" and "INSERT" in str(app.query_one("#editmode").label)
+        await prompt(app, pilot, "hello")
+        await wait(pilot, lambda: rec.tools)
+        assert rec.tools == {"insert_after"}
+        await pilot.press("f5")  # insert -> delete (works from the prompt too)
+        await prompt_typed(app, pilot, "second")
+        await wait(pilot, lambda: rec.tools == {"delete_lines"})
+        await pilot.press("f5")  # delete -> replace
+        p = app.query_one("#prompt")
+        await pilot.press(*"draft")
+        await pilot.press("up")
+        assert p.value == "second"
+        await pilot.press("up")
+        assert p.value == "hello"
+        await pilot.press("down", "down")
+        assert p.value == "draft"  # the unfinished text comes back
+        p.value = "third"
+        await pilot.press("enter")
+        await wait(pilot, lambda: rec.tools == {"edit_range"})
+        assert p.history == ["hello", "second", "third"]
+
+
+async def prompt_typed(app, pilot, text):  # the prompt is already focused
+    await pilot.press(*text, "enter")
+
+
+async def test_unoffered_tool_is_blocked(tmp_path):
+    root = tmp_path / "proj"
+    shutil.copytree("sample_project", root)
+    d = Daemon(root, Script("x = 1\n"))  # edit_range is not offered in insert mode
+    async with websockets.serve(d.serve, "localhost", 0) as srv, websockets.connect(f"ws://localhost:{srv.sockets[0].getsockname()[1]}") as ws:
+        await ws.send(json.dumps(dict(type="prompt", ref="r", path="contacts.py", start=6, end=13, mode="strict", edit="insert", prompt="hi")))
+        seen = []
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), 30))
+            seen.append(m)
+            if m["type"] in ("proposal", "no_proposal", "error"):
+                break
+    assert m["type"] == "no_proposal" and any("BLOCKED" in x.get("text", "") for x in seen)
+    assert (root / "contacts.py").read_text() == open("sample_project/contacts.py").read()  # nothing was written
+
+
+async def test_model_unreachable_message(tmp_path):
+    root = tmp_path / "proj"
+    shutil.copytree("sample_project", root)
+    d = Daemon(root, Model("http://localhost:9"))
+    async with websockets.serve(d.serve, "localhost", 0) as srv, websockets.connect(f"ws://localhost:{srv.sockets[0].getsockname()[1]}") as ws:
+        await ws.send(json.dumps(dict(type="prompt", ref="r", path="contacts.py", start=6, end=13, mode="strict", prompt="hi")))
+        while (m := json.loads(await asyncio.wait_for(ws.recv(), 20)))["type"] in ("stream", "hello"):
+            pass
+        assert m["type"] == "error" and "Up and Enter" in m["text"] and m["ref"] == "r"
+
+
+async def test_stale_daemon_warning(tmp_path):
+    for stamp, warned in (("oldcode", True), (None, False)):
+        async with _stale(tmp_path / str(warned), stamp) as (app, pilot):
+            assert any("older code" in str(s.render()) for s in app.main.query("#log Static")) == warned
+
+
+@asynccontextmanager
+async def _stale(tmp_path, stamp):
+    root = tmp_path / "proj"
+    shutil.copytree("sample_project", root)
+    d = Daemon(root, Rec())
+    if stamp:
+        d.stamp = stamp  # as if the daemon had been started before the code changed
+    async with websockets.serve(d.serve, "localhost", 0) as srv:
+        app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json")
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause(1)
+            yield app, pilot
+
+
+async def test_log_and_popup_survive_bracket_text(tmp_path):
+    """Regression: model/tool text with [ ] and quotes used to be parsed as markup and crash the app."""
+    async with running(tmp_path, Rec(), size=(120, 40)) as (app, pilot, root, d):
+        # the real failing log line: tool arguments cut off at 60 chars leave an unclosed "[" (old code: MarkupError)
+        nasty = """tool insert_after(inserts='[{\\'after_text\\': \\'f = open(DB)\\', \\'new_text\\': "print(\\'File ope', path='contacts.py', start='38', end='41')"""
+        app.main.log_line(Text(nasty, style="dim"))
+        app.main.log_line(Text("[/] [b] [$x] [red]boom[/red]", style="red"))
+        p = {"flagged": True, "shrinks": True, "summary": "contacts.py:1-2 -> 1 line(s) [OUTSIDE HINT]", "start": 1, "end": 2, "new_text": "x = 1\n"}
+        app.push_screen(ProposalScreen(p, "a = 1\nb = 2\n", "contacts.py", "strict", "replace"))
+        await pilot.pause(0.5)
+        assert any("start='38'" in str(w.render()) for w in app.main.query("#log Static"))
+        assert "[OUTSIDE HINT]" in str(app.screen.query_one("#head").render())
+
+
+async def test_proposal_scrolls_and_has_key_shortcuts(tmp_path):
+    big = "".join(f"x{i} = {i}\n" for i in range(200))  # a proposal far taller than the screen
+    async with running(tmp_path, Script(big), size=(100, 30)) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        body, btn = app.screen.query_one("#body"), app.screen.query_one("#approve")
+        assert body.max_scroll_y > 50  # there is a lot to scroll
+        assert btn.region.bottom <= app.screen.size.height and btn.region.height > 0  # and the buttons are still on screen
+        await pilot.press("pagedown", "down")
+        assert body.scroll_offset.y > 0  # keyboard scrolls the body
+        body.scroll_to(y=0, animate=False)
+        body.scroll_down(animate=False)  # wheel
+        await pilot.pause(0.2)
+        assert body.scroll_offset.y > 0
+        await pilot.press("space")  # space = tweak
+        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
+        await pilot.click("#cancel")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await pilot.press("enter")  # enter = approve
+        await wait(pilot, lambda: "x199 = 199" in read(root))
+    async with running(tmp_path / "b", Script("x = 1\n"), size=(100, 30)) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await pilot.press("escape")  # esc = deny
+        await wait(pilot, lambda: not isinstance(app.screen, ProposalScreen))
+        assert read(root) == open("sample_project/contacts.py").read()
+        assert any("denied" in str(w.render()) for w in app.main.query("#log Static"))
+
+
+async def test_enter_does_not_approve_a_malformed_proposal(tmp_path):
+    async with running(tmp_path, Script("def save_contact(:\n")) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        for _ in range(15):
+            await pilot.press("down")
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen), secs=30)
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, ProposalScreen) and read(root) == open("sample_project/contacts.py").read()
+
+
+async def test_tui_closes_its_socket_when_it_exits(tmp_path, caplog):
+    import logging
+    caplog.set_level(logging.ERROR)
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        pass  # leaving the block exits the app
+    await asyncio.sleep(1.5)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
+
+
+async def test_settings_slider_sets_the_thinking_budget_and_it_reaches_the_model(tmp_path):
+    rec = Rec()
+    async with running(tmp_path, rec) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "one")
+        await wait(pilot, lambda: rec.tools)
+        assert rec.think == 1024  # the default budget
+        await pilot.press("f7")
+        await wait(pilot, lambda: isinstance(app.screen, SettingsScreen))
+        slider = app.screen.query_one("#think")
+        assert slider.value == 1024
+        await pilot.press("right")
+        assert (slider.value, app.settings["think"]) == (2048, 2048)
+        await pilot.press("right", "right")  # stops at the last value
+        assert slider.value == 4096
+        await pilot.press("home")
+        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0}  # saved
+        await pilot.click("#think", offset=(2 * Slider.W + 1, 0))  # click the third stop
+        assert slider.value == 512
+        await pilot.press("end", "left")
+        assert slider.value == 2048
+        await pilot.press("home")
+        await pilot.press("ctrl+comma")  # the other shortcut closes it again
+        await wait(pilot, lambda: not isinstance(app.screen, SettingsScreen))
+        await pilot.press("escape")  # focus is on the prompt after the earlier send; Esc returns to the editor
+        rec.tools = None
+        await prompt(app, pilot, "two")
+        await wait(pilot, lambda: rec.tools)
+        assert rec.think == 0  # off: the daemon does not ask the model to think
+        await pilot.press("f7")
+        await pilot.press("escape")  # and Esc closes the menu too
+        await wait(pilot, lambda: not isinstance(app.screen, SettingsScreen))
+
+
+async def test_settings_are_loaded_on_start(tmp_path):
+    (tmp_path / "settings.json").write_text('{"think": 512}')
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        assert app.settings["think"] == 512
+        await pilot.press("f7")
+        await wait(pilot, lambda: isinstance(app.screen, SettingsScreen))
+        assert app.screen.query_one("#think").value == 512
+    for name, text, want in [("old_off", '{"think": false}', 0), ("old_on", '{"think": true}', 1024),  # the old on/off switch
+                             ("odd", '{"think": 77}', 1024), ("bad", "{not json", 1024)]:  # unknown value / damaged file: default
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "settings.json").write_text(text)
+        async with running(tmp_path / name, Rec()) as (app, pilot, root, d):
+            assert app.settings["think"] == want, name
+
+
+async def test_shift_j_extends_the_highlight_in_the_tui(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await pilot.press("J", "J")  # holding shift with j
+        assert app.main.ed.sel() == (0, 2)
+        await pilot.press("K")
+        assert app.main.ed.sel() == (0, 1)
+
+
+async def test_g_G_and_braces_move_in_the_tui(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        last = len(app.main.ed.lines) - 1
+        await pilot.press("G")
+        assert app.main.ed.row == last
+        await pilot.press("{")  # shift+bracket keys arrive as the characters themselves
+        assert app.main.ed.row < last and not app.main.ed.lines[app.main.ed.row].strip()
+        await pilot.press("}")
+        assert app.main.ed.row == last or not app.main.ed.lines[app.main.ed.row].strip()
+        await pilot.press("g")
+        assert app.main.ed.row == 0
+
+
+async def test_plus_button_creates_and_opens_a_file_and_pencil_renames(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await pilot.click("#newfile")
+        await wait(pilot, lambda: isinstance(app.screen, NameScreen))
+        await pilot.press(*"util", "enter")
+        await wait(pilot, lambda: app.main.path == "util.py")  # created, listed and opened
+        ol = app.query_one("#files", OptionList)
+        names = [str(ol.get_option_at_index(i).prompt) for i in range(ol.option_count)]
+        assert (root / "util.py").read_text() == "" and "util.py" in names
+        ol.highlighted = names.index("util.py")  # rename the highlighted file
+        await pilot.click("#renamefile")
+        await wait(pilot, lambda: isinstance(app.screen, NameScreen))
+        assert app.screen.query_one(Input).value == "util.py"
+        await pilot.press(*"tools", "enter")  # the old name is selected, so typing replaces it
+        await wait(pilot, lambda: app.main.path == "tools.py")  # the open file followed the rename
+        assert (root / "tools.py").exists() and not (root / "util.py").exists()
+        await pilot.click("#newfile")  # Esc cancels
+        await wait(pilot, lambda: isinstance(app.screen, NameScreen))
+        await pilot.press("x", "escape")
+        await wait(pilot, lambda: not isinstance(app.screen, NameScreen))
+        assert not (root / "x.py").exists()
+
+
+async def test_palette_offers_new_file_and_rename_file(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        titles = {c.title: c for c in app.get_system_commands(app.screen)}
+        assert {"New file", "Rename file"} <= set(titles)
+        titles["New file"].callback()
+        await wait(pilot, lambda: isinstance(app.screen, NameScreen))
+        await pilot.press(*"fromcmd", "enter")
+        await wait(pilot, lambda: app.main.path == "fromcmd.py")

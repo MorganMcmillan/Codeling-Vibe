@@ -1,0 +1,665 @@
+"""Textual TUI frontend (stands in for the phone app). Talks only to the daemon over a websocket.
+The editor is Vim-flavoured: highlighted lines act as a visual-line selection (see codeling/vim.py).
+Keys (normal mode): arrows/hjkl/w/e move, shift+arrows or v highlight, d delete, c change, y yank, p/P paste, i/I/a/A insert,
+Enter jumps to the prompt (Esc comes back), F2 strict/highlight, F5 edit mode, Ctrl+S save, F6 stop the model, F8 force output (cut thinking short), F3 audit, F7 or Ctrl+, settings."""
+import asyncio
+import difflib
+import json
+import sys
+from pathlib import Path
+import time
+import uuid
+
+from rich.syntax import Syntax
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.geometry import Region
+from textual.screen import ModalScreen
+from textual.binding import Binding
+from textual.message import Message
+from textual.app import SystemCommand
+from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionList, Static
+from websockets.asyncio.client import connect
+
+from codeling import clip
+from codeling.locks import apply_lines
+from codeling.version import code_stamp
+from codeling.vim import Editor
+
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+GUTTER = 5  # "> 12 " in front of every line
+
+
+class HistoryInput(Input):
+    """Prompt box where Up/Down walk through earlier prompts (so a failed send is one Up + Enter from a retry); Esc returns to the editor."""
+    BINDINGS = [("up", "hist(-1)", "older prompt"), ("down", "hist(1)", "newer prompt"), ("escape", "back", "editor")]
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.history, self.pos, self.draft = [], 0, ""
+
+    def remember(self, text):
+        if text and (not self.history or self.history[-1] != text):
+            self.history.append(text)
+        self.pos = len(self.history)
+
+    def action_hist(self, d):
+        if not self.history:
+            return
+        if self.pos == len(self.history):
+            self.draft = self.value  # keep what was being typed
+        self.pos = max(0, min(len(self.history), self.pos + d))
+        self.value = self.draft if self.pos == len(self.history) else self.history[self.pos]
+        self.cursor_position = len(self.value)
+
+    def action_back(self):
+        next(a for a in self.ancestors if isinstance(a, EditorPane)).query_one(Code).focus()
+
+
+class Code(Static, can_focus=True):
+    """Draws the editor buffer and forwards keys and mouse to its pane."""
+    dragging = False
+
+    def __init__(self, pane, **k):
+        super().__init__(**k)
+        self.pane = pane
+
+    def draw(self):
+        p, ed = self.pane, self.pane.ed
+        lo, hi = ed.sel()
+        t = Text(no_wrap=True)
+        for r in range(ed.lo, ed.hi + 1):
+            tint = "on #3a3a00" if lo <= r <= hi else ("on #003a3a" if p.lock and p.lock[0] <= r <= p.lock[1] else "")
+            t.append(f"{'>' if r == ed.row else ' '}{r + 1:3} ", style=tint)
+            line = ed.lines[r]
+            if r == ed.row:  # the character under the cursor is reversed
+                t.append(line[: ed.col], style=tint)
+                t.append(line[ed.col : ed.col + 1] or " ", style=(tint + " reverse").strip())
+                t.append(line[ed.col + 1 :], style=tint)
+            else:
+                t.append(line, style=tint)
+            t.append("\n")
+        self.update(t)
+        self.call_after_refresh(self.parent.scroll_to_region, Region(0, ed.row - ed.lo, 1, 1), animate=False)  # keep the cursor visible
+
+    def on_key(self, e):
+        if self.pane.key(e.key, e.character if e.is_printable else None):
+            e.stop()
+            e.prevent_default()
+
+    def _at(self, e):
+        ed = self.pane.ed
+        return max(ed.lo, min(ed.hi, ed.lo + e.y)), max(0, e.x - GUTTER)
+
+    def on_mouse_down(self, e):
+        self.focus()
+        self.capture_mouse()
+        self.dragging = True
+        self.pane.ed.set_cursor(*self._at(e))
+        self.pane.redraw()
+
+    def on_mouse_move(self, e):
+        if self.dragging:
+            self.pane.ed.set_cursor(*self._at(e), extend=True)  # the anchor stays where the drag began
+            self.pane.redraw()
+
+    def on_mouse_up(self, e):
+        self.dragging = False
+        self.release_mouse()
+
+
+class EditorPane(Vertical):
+    """An editor, its log and its prompt. The main screen has one; every tweak sub-view is another, so tweaks nest."""
+
+    def __init__(self, register, text="", path=None, window=None, mode="strict", edit="replace", main=False, **k):
+        super().__init__(**k)
+        self.ref = uuid.uuid4().hex[:8]  # replies from the daemon carry this, so they find the right view
+        self.register, self.path, self.mode, self.edit, self.main = register, path, mode, edit, main
+        self.ed = Editor(text.splitlines(), window, register)
+        self.lock = None  # (lo, hi) rows highlighted for the model, shown in teal
+        self.live = self.busy_since = self.pending = None
+        self.disk_hash = ""
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="codewrap"):
+            yield Code(self, id="code")
+        yield Static("", id="vstatus")
+        yield VerticalScroll(id="log")
+        with Horizontal(id="promptrow"):
+            yield HistoryInput(placeholder="Tell the model what to change in the highlighted lines, Enter to send (Up/Down: history, Esc: back to editor)", id="prompt")
+            yield Button("Force output", id="force", variant="warning")
+            yield Button("Stop", id="stop", variant="error")
+            yield Button(f"Edit: {self.edit.upper()}", id="editmode")
+
+    def on_mount(self):
+        self.app.panes[self.ref] = self
+        for b in self.query(Button):
+            b.can_focus = False  # keep keys on the editor and the prompt
+        self.query_one("#stop").display = self.query_one("#force").display = False
+        self.redraw()
+        if not self.main:
+            self.query_one(Code).focus()
+
+    def on_unmount(self):
+        self.app.panes.pop(self.ref, None)
+        if self.busy_since is not None:
+            asyncio.create_task(self.app.send(type="cancel", ref=self.ref))
+
+    # --- editor ---
+    def redraw(self):
+        self.query_one(Code).draw()
+        ed = self.ed
+        mode = "INSERT" if ed.mode == "insert" else "NORMAL"
+        self.query_one("#vstatus", Static).update(Text(
+            f"-- {mode} --  {ed.row + 1}:{ed.col + 1}  lines {ed.lo + 1}-{ed.hi + 1}  {'[modified]' if ed.modified else ''}  "
+            f"model: {self.mode.upper()} / {self.edit.upper()}", style="dim"))
+        if self.main:
+            self.app.sub_title = f"{self.path or '-'}"
+
+    def key(self, key, ch):
+        ed = self.ed
+        if ed.mode == "normal" and key == "enter":
+            self.query_one("#prompt").focus()
+            return True
+        if ed.mode == "normal" and ch in ("p", "P") and (sys_text := clip.paste()):
+            ed.register[:] = sys_text.removesuffix("\n").split("\n")  # paste what is on the system clipboard (always as whole lines)
+        handled = ed.key(key, ch)
+        if ed.yanked is not None:
+            ok = clip.copy(ed.yanked + "\n")  # linewise, like Vim: a trailing newline keeps blank lines intact
+            ed.yanked = None
+            self.log_line(Text(f"yanked {len(ed.register)} line(s)" + ("" if ok else " (no system clipboard tool found; kept in the editor only)"), style="dim"))
+        if handled:
+            self.redraw()
+        return handled
+
+    def load(self, path, text, disk_hash):
+        self.path, self.disk_hash, self.lock = path, disk_hash, None
+        self.apply_text(text)
+        self.query_one(Code).focus()
+
+    def apply_text(self, text, window=None, lock=None):
+        self.ed = Editor(text.splitlines(), window, self.register)
+        self.lock = lock
+        if lock and not window:
+            self.ed.set_cursor(lock[0])
+        if self.main:
+            self.ed.mark_saved()
+        self.redraw()
+
+    def toggle_mode(self):
+        self.mode = "highlight" if self.mode == "strict" else "strict"
+        self.redraw()
+
+    def cycle_edit(self):  # like Vim modes: restrict which kind of edit the model may make
+        self.edit = {"replace": "insert", "insert": "delete", "delete": "replace"}[self.edit]
+        self.query_one("#editmode", Button).label = f"Edit: {self.edit.upper()}"
+        self.redraw()
+
+    def on_button_pressed(self, e):
+        if e.button.id == "editmode":
+            self.cycle_edit()
+            e.stop()
+        elif e.button.id == "stop":
+            self.stop()
+            e.stop()
+        elif e.button.id == "force":
+            self.force()
+            e.stop()
+
+    # --- log ---
+    def log_line(self, s):  # s: a Text (any content) or a str of trusted markup written in this file; never put model/tool/git text in a str
+        log = self.query_one("#log")
+        log.mount(Static(s))
+        log.scroll_end(animate=False)
+
+    async def start_live(self):
+        """A dropdown at the end of the log: its title is the spinner, its body is the model's output as it streams in."""
+        self.live_text = Text()
+        self.live_view = Static(self.live_text)
+        self.live = Collapsible(self.live_view, title="model is working...", collapsed=True)
+        self.busy_since = time.monotonic()
+        self.query_one("#stop").display = self.query_one("#force").display = True
+        log = self.query_one("#log")
+        await log.mount(self.live)
+        log.scroll_end(animate=False)
+
+    def live_append(self, sub, text):
+        if self.live is None:
+            return
+        style = {"thinking": "dim italic", "tool": "cyan", "step": "bold dim"}.get(sub, "")
+        self.live_text.append(text, style=style)
+        self.live_view.update(self.live_text)
+        if not self.live.collapsed:
+            self.query_one("#log").scroll_end(animate=False)
+
+    def end_live(self, stopped=False):
+        if self.live is not None:
+            secs = time.monotonic() - self.busy_since
+            self.live.title = f"{'stopped' if stopped else 'model output'} ({len(self.live_text)} chars, {secs:.0f}s)"
+        self.live, self.busy_since = None, None
+        self.query_one("#stop").display = self.query_one("#force").display = False
+
+    def tick(self):
+        if self.live is not None and self.busy_since is not None:
+            t = time.monotonic() - self.busy_since
+            self.live.title = f"{SPIN[int(t * 10) % 10]} model is working... {t:.0f}s  (click to watch)"
+
+    def force(self):  # cut the model's thinking short: it is handed its notes and must call a tool now
+        if self.busy_since is not None:
+            asyncio.create_task(self.app.send(type="force", ref=self.ref))
+
+    def stop(self):
+        if self.busy_since is not None:
+            asyncio.create_task(self.app.send(type="cancel", ref=self.ref))
+
+    # --- talking to the daemon ---
+    async def on_input_submitted(self, e):
+        e.stop()
+        value = e.value.strip()
+        if not self.path or not value:
+            return
+        lo, hi = self.ed.sel()
+        self.lock = (lo, hi)
+        self.redraw()
+        self.log_line(Text.assemble(("you", "bold"), f" ({self.mode} {lo + 1}-{hi + 1}): {value}"))
+        e.input.remember(value)
+        e.input.value = ""
+        await self.start_live()
+        await self.app.send(type="prompt", ref=self.ref, path=self.path, start=lo + 1, end=hi + 1, mode=self.mode, edit=self.edit, prompt=value,
+                            text=self.ed.text(), think=self.app.settings["think"])
+
+    async def save(self):
+        await self.app.send(type="file.save", ref=self.ref, path=self.path, text=self.ed.text(), disk_hash=self.disk_hash, source="user", summary="edit")
+
+    async def receive(self, m):
+        t = m["type"]
+        if t in ("proposal", "no_proposal", "error", "cancelled"):
+            self.end_live(stopped=t == "cancelled")
+        if t == "stream":
+            self.live_append(m["sub"], m["text"])
+        elif t == "event":
+            self.log_line(Text(m["text"], style="dim"))
+        elif t == "no_proposal":
+            self.log_line(Text("no proposal produced", style="yellow"))
+        elif t == "cancelled":
+            self.log_line(Text("stopped", style="yellow"))
+        elif t == "error":
+            self.pending = None
+            self.log_line(Text(m["text"], style="red"))
+        elif t == "audit":
+            for r in m["rows"]:
+                self.log_line(Text.assemble(("audit ", "cyan"), f"{r['ts']} {r['tool']} {r['outcome']} {r['bytes']}B"))
+        elif t == "proposal":
+            self.app.push_screen(ProposalScreen(m, self.ed.text(), self.path, self.mode, self.edit), lambda res, p=m: self.decided(res, p))
+        elif t == "saved":
+            self.disk_hash = m["hash"]
+            if self.pending:
+                (after, lock), self.pending = self.pending, None
+                self.apply_text(after, lock=lock)
+            else:
+                self.ed.mark_saved()
+                self.redraw()
+            self.log_line(Text.assemble(("saved ", "green"), m["commit"]))
+
+    def decided(self, res, p):
+        if not res or res[0] != "approve":
+            self.log_line(Text("denied", style="yellow"))
+            return
+        _, after, win = res
+        nl = p.get("new_lock")
+        lock = (nl["start"] - 1, nl["end"] - 1) if nl else None
+        if self.main:  # approving applies the change to the buffer, saves the file and commits it
+            self.pending = (after, lock)
+            asyncio.create_task(self.app.send(type="file.save", ref=self.ref, path=self.path, text=after, disk_hash=self.disk_hash, source="proposal", summary=p["summary"]))
+        else:  # inside a tweak view approving only changes that view's text
+            self.apply_text(after, window=win, lock=lock)
+
+
+class ProposalScreen(ModalScreen):
+    """A proposed edit. Tweak opens an editor on the proposed text; what you do there becomes the new proposal. Tweaks nest."""
+
+    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak")]
+
+    def __init__(self, p, before, path, mode, edit):
+        super().__init__()
+        self.p, self.before, self.path, self.mode, self.edit = p, before, path, mode, edit
+        self.after = apply_lines(before, p["start"], p["end"], p["new_text"])
+        n = max(1, len(p["new_text"].splitlines()))
+        self.win = (p["start"] - 1, p["start"] + n - 2)  # the proposed lines, 0-based; a tweak can only change these
+        self.tweaked = False
+
+    def error(self):  # a proposal that does not compile can be tweaked but never approved
+        if not self.path.endswith(".py"):
+            return ""
+        try:
+            compile(self.after, self.path, "exec")
+            return ""
+        except SyntaxError as e:
+            return f"line {e.lineno}: {e.msg}"
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal"):
+            with VerticalScroll(id="body"):  # scrolls (wheel, arrows, PageUp/Down) so a long diff never pushes the buttons away
+                yield Static(id="head")
+                yield Static(id="warn")
+                yield Static(id="diff")
+            with Horizontal(id="buttons"):
+                yield Button("Approve (Enter)", id="approve", variant="success")
+                yield Button("Tweak (Space)", id="tweak_btn", variant="warning")
+                yield Button("Deny (Esc)", id="deny", variant="error")
+
+    def on_mount(self):
+        for b in self.query(Button):
+            b.can_focus = False  # a focused button would swallow Enter/Space; the keys are screen bindings
+        self.query_one("#body").focus()
+        self.refresh_view()
+
+    def action_approve(self):
+        if self.error():
+            self.notify("Malformed: it does not compile yet. Press Space to tweak it first.", severity="warning")
+        else:
+            self.dismiss(("approve", self.after, self.win))
+
+    def action_tweak(self):
+        self.app.push_screen(EditorScreen(self.after, self.path, self.win, self.mode, self.edit), self.back_from_tweak)
+
+    def action_deny(self):
+        self.dismiss(("deny", None, None))
+
+    def refresh_view(self):
+        p, err = self.p, self.error()
+        self.query_one("#head", Static).update(Text.assemble(
+            ("OUTSIDE HINT ", "bold red") if p.get("flagged") else "", (p["summary"], "bold"), (" (tweaked)", "italic") if self.tweaked else ""))
+        warn = self.query_one("#warn", Static)
+        if err:
+            warn.update(Text.assemble(("MALFORMED: ", "bold red"), f"{err}. Approve is disabled until it compiles. Press Tweak to fix it by hand, "
+                                      "or highlight just the broken lines there and ask the model about them."))
+        elif p.get("shrinks") and not self.tweaked:
+            warn.update(Text.assemble(("WARNING: ", "bold red"), "this replaces most of the locked lines with far fewer. If you only wanted to ADD code, press Deny, "
+                                      "switch the edit mode to INSERT (F5 or the button), and retry with Up + Enter. Or press Tweak to fix the text by hand."))
+        warn.display = bool(err or (p.get("shrinks") and not self.tweaked))
+        diff = "".join(difflib.unified_diff(self.before.splitlines(True), self.after.splitlines(True), f"a/{self.path}", f"b/{self.path}"))
+        self.query_one("#diff", Static).update(Syntax(diff or "(no change)", "diff", theme="ansi_dark"))
+        self.query_one("#approve", Button).disabled = bool(err)
+
+    def on_button_pressed(self, e):
+        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny}[e.button.id]()
+
+    def back_from_tweak(self, res):
+        if res:
+            self.after, self.win = res
+            self.tweaked = True
+            self.refresh_view()
+
+
+class EditorScreen(ModalScreen):
+    """The tweak sub-view: the same editor, limited to the proposed lines. Highlight and prompt the model as in the main editor."""
+
+    def __init__(self, text, path, window, mode, edit):
+        super().__init__()
+        self.args = (text, path, window, mode, edit)
+
+    def compose(self) -> ComposeResult:
+        text, path, window, mode, edit = self.args
+        with Vertical(id="modal"):
+            yield Static(Text("Tweak: edit the proposed lines by hand, or highlight lines and prompt the model. Only the proposed lines can change.", style="bold"))
+            yield EditorPane(self.app.register, text, path, window, mode, edit)
+            with Horizontal():
+                yield Button("Use this", id="use", variant="success")
+                yield Button("Cancel tweak", id="cancel", variant="error")
+
+    def on_button_pressed(self, e):
+        pane = self.query_one(EditorPane)
+        if e.button.id == "use":
+            self.dismiss((pane.ed.text(), pane.ed.window))
+        elif e.button.id == "cancel":
+            self.dismiss(None)
+
+
+THINK_STOPS = (0, 256, 512, 1024, 2048, 4096)  # token budget for the model's thinking; 0 = off
+
+
+class Slider(Static, can_focus=True):
+    """A row of stops; click one or use Left/Right (h/l), Home, End."""
+    BINDINGS = [("left,h", "step(-1)", "less"), ("right,l", "step(1)", "more"), ("home", "pick(0)", "min"), ("end", "pick(-1)", "max")]
+    W = 8  # columns per stop
+
+    class Changed(Message):
+        def __init__(self, slider, value):
+            super().__init__()
+            self.slider, self.value = slider, value
+
+    def __init__(self, stops, value, **kw):
+        super().__init__(**kw)
+        self.stops, self.i = stops, stops.index(value)
+
+    @property
+    def value(self):
+        return self.stops[self.i]
+
+    def render(self):
+        track, labels = Text(), Text()
+        for n, s in enumerate(self.stops):
+            on = n == self.i
+            track.append(("●" if on else "○") + ("─" * (self.W - 1) if n < len(self.stops) - 1 else ""), style="bold" if on else "dim")
+            labels.append(("off" if s == 0 else str(s)).ljust(self.W), style="bold" if on else "dim")
+        return Text("\n").join([track, labels])
+
+    def pick(self, i):
+        i = max(0, min(len(self.stops) - 1, i))
+        if i != self.i:
+            self.i = i
+            self.refresh()
+            self.post_message(self.Changed(self, self.value))
+
+    def action_step(self, d: int):
+        self.pick(self.i + d)
+
+    def action_pick(self, i: int):
+        self.pick(i if i >= 0 else len(self.stops) - 1)
+
+    def on_click(self, e):
+        self.focus()
+        self.pick(e.x // self.W)
+
+
+class SettingsScreen(ModalScreen):
+    """Settings. Changes apply at once and are saved."""
+    BINDINGS = [("escape", "close", "close"), ("ctrl+comma", "close", "close"), ("f7", "close", "close")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings"):
+            yield Static(Text("Settings", style="bold"))
+            yield Static(Text("Thinking budget (tokens). The model reasons before it acts; you can read it in the \"model is working\" dropdown. "
+                              "More is slower, and a small model often rambles. Past the budget it is cut off and told to act. 0 turns thinking off.", style=""))
+            yield Slider(THINK_STOPS, self.app.settings["think"], id="think")
+            yield Static(Text("Left/Right or click to change. Esc, F7 or Ctrl+, closes this.", style="dim"))
+
+    def on_mount(self):
+        self.query_one("#think").focus()
+
+    def on_slider_changed(self, e):
+        self.app.settings["think"] = e.value
+        self.app.save_settings()
+
+    def action_close(self):
+        self.dismiss()
+
+
+class NameScreen(ModalScreen):
+    """Asks for a file name. Enter accepts, Esc cancels."""
+    BINDINGS = [("escape", "cancel", "cancel")]
+
+    def __init__(self, title, value=""):
+        super().__init__()
+        self.title_text, self.value = title, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings"):
+            yield Static(Text(self.title_text, style="bold"))
+            yield Input(self.value, id="name", placeholder="path/to/file.py")
+            yield Static(Text("Enter to accept, Esc to cancel. A name without an extension gets .py.", style="dim"))
+
+    def on_mount(self):
+        self.query_one(Input).focus()
+        self.query_one(Input).select_all()  # typing replaces the old name
+
+    def on_input_submitted(self, e):
+        e.stop()
+        self.dismiss(e.value.strip() or None)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
+class CodelingApp(App):
+    CSS = """
+    #side {width: 24;} #files {height: 1fr;} #filebtns {height: 1;} #filebtns Button {min-width: 5; margin-right: 1;} #main {width: 1fr;}
+    #codewrap {height: 1fr;} #code {height: auto;}
+    #vstatus {height: 1;}
+    #log {height: 10; border: round gray;} Collapsible {padding: 0; margin: 0;}
+    #promptrow {height: 3;} #prompt {width: 1fr;} #editmode {width: 18;} #stop {width: 8;} #force {width: 16;}
+    #settings {width: 80; height: auto; background: $surface; border: thick $accent; padding: 1;}
+    #settings Static {margin-bottom: 1;} Slider {height: 2; margin-bottom: 1;} Slider:focus {background: $boost;}
+    #modal {width: 95%; height: 95%; background: $surface; border: thick $accent; padding: 1;}
+    #body {height: 1fr;} #buttons {height: 3;}
+    #diff, #head {height: auto;} #warn {height: auto; margin-bottom: 1;}
+    ModalScreen {align: center middle;}
+    """
+    BINDINGS = [("f2", "mode", "strict/highlight"), ("f3", "audit", "audit"), ("f5", "edit", "edit mode"),
+                ("ctrl+s", "save", "save"), ("f6", "stop", "stop model"), ("f8", "force", "force output"),
+                ("f7", "settings", "settings"), Binding("ctrl+comma", "settings", "settings", show=False)]  # ctrl+, only reaches terminals that report it; F7 always works
+
+    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json"):
+        super().__init__()
+        self.url, self.ws, self.settings_path = url, None, Path(settings_path)
+        self.settings = {"think": 1024}  # the model should think before every edit; the settings menu can turn it off
+        try:
+            self.settings |= json.loads(self.settings_path.read_text())
+        except (OSError, ValueError):
+            pass  # first run, or a damaged file: use the defaults
+        if isinstance(self.settings["think"], bool):  # older settings files had an on/off switch
+            self.settings["think"] = 1024 if self.settings["think"] else 0
+        if self.settings["think"] not in THINK_STOPS:
+            self.settings["think"] = 1024
+        self.register = []  # yanked lines, shared by every editor
+        self.panes: dict[str, EditorPane] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Horizontal():
+            with Vertical(id="side"):
+                with Horizontal(id="filebtns"):
+                    yield Button("+", id="newfile", compact=True, tooltip="New file")
+                    yield Button("✎", id="renamefile", compact=True, tooltip="Rename the selected file")
+                yield OptionList(id="files")
+            self.main = EditorPane(self.register, main=True, id="main")
+            yield self.main
+        yield Footer()
+
+    def get_system_commands(self, screen):
+        yield from super().get_system_commands(screen)
+        yield SystemCommand("New file", "Create an empty .py file in the project", self.action_new_file)
+        yield SystemCommand("Rename file", "Rename the selected file", self.action_rename_file)
+
+    def on_button_pressed(self, e):
+        if e.button.id in ("newfile", "renamefile"):
+            e.stop()
+            (self.action_new_file if e.button.id == "newfile" else self.action_rename_file)()
+
+    def action_new_file(self):
+        self.push_screen(NameScreen("New file"), lambda name: name and asyncio.create_task(self.send(type="file.create", path=name)))
+
+    def action_rename_file(self):
+        ol = self.screen_stack[0].query_one("#files", OptionList)
+        old = str(ol.get_option_at_index(ol.highlighted).prompt) if ol.highlighted is not None else self.main.path
+        if not old:
+            return self.main.log_line(Text("Select a file in the list first.", style="yellow"))
+        self.push_screen(NameScreen(f"Rename {old} to", old), lambda name: name and name != old and asyncio.create_task(self.send(type="file.rename", path=old, new_path=name)))
+
+    async def on_mount(self):
+        for b in self.query("#filebtns Button"):
+            b.can_focus = False
+        self.ws = await connect(self.url)
+        self.run_worker(self.listen())
+        await self.send(type="files.get")
+        self.set_interval(0.1, lambda: [p.tick() for p in list(self.panes.values())])
+
+    async def on_unmount(self):
+        if self.ws:
+            await self.ws.close()  # say goodbye properly; otherwise the daemon sees the socket vanish
+
+    async def send(self, **m):
+        await self.ws.send(json.dumps(m))
+
+    def save_settings(self):
+        self.settings_path.write_text(json.dumps(self.settings, indent=2))
+
+    def action_settings(self):
+        if not isinstance(self.screen, SettingsScreen):
+            self.push_screen(SettingsScreen())
+
+    def pane(self):  # the editor on the screen the user is looking at
+        return next(iter(self.screen.query(EditorPane)), None)
+
+    def action_mode(self):
+        if p := self.pane():
+            p.toggle_mode()
+
+    def action_edit(self):
+        if p := self.pane():
+            p.cycle_edit()
+
+    def action_force(self):
+        if p := self.pane():
+            p.force()
+
+    def action_stop(self):
+        if p := self.pane():
+            p.stop()
+
+    async def action_save(self):
+        if (p := self.pane()) and p.path:
+            await p.save()
+
+    async def action_audit(self):
+        if p := self.pane():
+            await self.send(type="audit.get", ref=p.ref)
+
+    async def on_option_list_option_selected(self, e):
+        if self.main.ed.modified:
+            self.main.log_line(Text("unsaved changes in the previous file were discarded", style="yellow"))
+        await self.send(type="file.get", path=str(e.option.prompt))
+
+    async def listen(self):
+        async for raw in self.ws:
+            m = json.loads(raw)
+            t = m["type"]
+            if t == "hello":
+                if m["stamp"] != code_stamp():
+                    self.main.log_line(Text("The daemon is running older code than what is on disk. Restart it "
+                                            "(Ctrl+C, then rerun python -m codeling.daemon ...), or new features will silently not work.", style="bold red"))
+            elif t == "created":
+                if self.main.ed.modified:
+                    self.main.log_line(Text("unsaved changes in the previous file were discarded", style="yellow"))
+                await self.send(type="file.get", path=m["path"])  # open it
+            elif t == "renamed":
+                if self.main.path == m["path"]:
+                    self.main.path = m["new_path"]
+                    self.main.redraw()
+                self.main.log_line(Text(f"renamed {m['path']} -> {m['new_path']}", style="green"))
+            elif t == "files":
+                ol = self.screen_stack[0].query_one("#files", OptionList)
+                ol.clear_options()
+                ol.add_options(m["files"])
+            elif t == "file":
+                self.main.load(m["path"], m["text"], m["hash"])
+            elif pane := self.panes.get(m.get("ref")):
+                await pane.receive(m)
+            elif t == "error":
+                self.main.log_line(Text(m["text"], style="red"))
+
+
+if __name__ == "__main__":
+    CodelingApp(sys.argv[1] if len(sys.argv) > 1 else "ws://localhost:8765").run()

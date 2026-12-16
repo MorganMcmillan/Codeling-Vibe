@@ -1,0 +1,18 @@
+[project]
+name = "codeling-vibe"
+version = "0.0.1"
+description = "Throwaway prototype of Codeling: Textual TUI + MCP server + local LLM"
+requires-python = ">=3.12"
+dependencies = [
+    "textual",
+    "mcp",
+    "httpx",
+    "pytest",
+    "pytest-asyncio",
+    "websockets>=17.4",
+    "pyperclip>=1.11.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
