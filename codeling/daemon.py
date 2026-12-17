@@ -18,6 +18,7 @@ import websockets
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from codeling.cloud import CloudModel
 from codeling.agent import HIDDEN, STRICT_HIDDEN, Model, ask, run_agent, to_openai
 from codeling.index import Index
 from codeling.locks import Lock, text_hash
@@ -29,6 +30,7 @@ SCOPE = ("*.py", "docs/*")  # files a user save or a proposal may touch
 class Daemon:
     def __init__(self, root, model):
         self.root, self.model = Path(root).resolve(), model
+        self.local = model  # what to go back to when the cloud model is deselected
         self.audit = Path(tempfile.mkdtemp()) / "audit.jsonl"
         self.stamp = code_stamp()  # taken at startup: tells a frontend if this process predates the code on disk
         self.index = Index()  # in memory: rebuilt from the files, never written into the project
@@ -147,6 +149,9 @@ class Daemon:
         t, ref = m["type"], m.get("ref")
         if t == "files.get":
             await send(type="files", files=self.listing())
+        elif t == "model.use":  # the TUI picked a cloud model (with its key, kept only in memory here) or went back to the local one
+            self.model = CloudModel(m["key"], m["cloud"]) if m.get("cloud") else self.local
+            await send(type="event", ref=ref, text=f"model: {m['cloud'] or 'local'}")
         elif t == "file.create":
             rel, p = self.new_name(m["path"])
             p.parent.mkdir(parents=True, exist_ok=True)

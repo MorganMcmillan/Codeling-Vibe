@@ -81,7 +81,7 @@ def test_models_are_the_default_plus_cached_gguf_files(monkeypatch, tmp_path):
             (d / f).write_text("")
     monkeypatch.setattr(launch, "HF_CACHE", hub)
     monkeypatch.delenv("CODELING_LLAMA_ARGS", raising=False)
-    ms = launch.models()
+    ms = [m for m in launch.models() if not m.get("cloud")]  # the cloud models come after the local ones
     assert [m["label"] for m in ms] == ["Qwen2.5-Coder-7B-Instruct Q4_K_M (default)", "acme/tiny-GGUF: big-00001-of-00002.gguf",  # later shards, projectors and the default's own file are not listed
                                         "acme/tiny-GGUF: tiny-q4.gguf", "ggml-org/SmolLM3-3B-GGUF: SmolLM3-Q4_K_M.gguf"]
     assert ms[0]["args"][:2] == ["-hf", launch.DEFAULT_MODEL] and ms[0]["thinks"] is False

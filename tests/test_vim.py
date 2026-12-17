@@ -209,3 +209,14 @@ def test_greater_and_less_than_shift_the_highlighted_lines():
     ed = Editor(["  a", "      b"]); ed.key("shift+down"); press(ed, "<")
     assert ed.lines == ["a", "  b"]  # removes up to 4 spaces, never more than there are
     ed = Editor(SRC, window=(4, 5)); ed.set_cursor(4); press(ed, ">"); assert ed.lines[4] == "    def g():" and ed.lines[5] == SRC[5]  # only the highlighted line
+
+
+def test_search_moves_to_matches_in_both_directions_and_wraps():
+    e = Editor(["def a():", "    x = 1", "def b():", "    x = 2"])
+    assert e.search("x") and (e.row, e.col) == (1, 4)
+    assert e.search("x") and e.row == 3
+    assert e.search("x") and e.row == 1  # wrapped
+    assert e.search("x", -1) and e.row == 3  # backwards wraps too
+    assert e.search("def", -1) and (e.row, e.col) == (2, 0)
+    assert e.search("(") and (e.row, e.col) == (2, 5)  # not a valid regex: searched as plain text
+    assert not e.search("zzz") and e.row == 2

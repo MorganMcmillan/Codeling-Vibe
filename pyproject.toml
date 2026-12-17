@@ -12,6 +12,7 @@ dependencies = [
     "websockets>=17.4",
     "pyperclip>=1.11.0",
     "ripgrepy>=2.2.0",
+    "anthropic>=2.22.0",
 ]
 
 [tool.pytest.ini_options]

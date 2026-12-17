@@ -14,7 +14,6 @@ from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.geometry import Region
 from textual.binding import Binding
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -22,6 +21,7 @@ from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionLi
 from websockets.asyncio.client import connect
 
 from codeling import clip
+from codeling.cloud import CLOUD_MODELS, check_key, load_key, save_key
 from codeling.launch import Launcher, models
 from codeling.locks import apply_lines
 from codeling.version import code_stamp
@@ -57,6 +57,9 @@ class HistoryInput(Input):
         next(a for a in self.ancestors if isinstance(a, EditorPane)).query_one(Code).focus()
 
 
+SCROLLOFF = 3  # rows kept between the cursor and the top / bottom edge while scrolling
+
+
 class Code(Static, can_focus=True):
     """Draws the editor buffer and forwards keys and mouse to its pane."""
     dragging = False
@@ -65,10 +68,10 @@ class Code(Static, can_focus=True):
         super().__init__(**k)
         self.pane = pane
 
-    def draw(self):
+    def draw(self, align=None):
         p, ed = self.pane, self.pane.ed
         lo, hi = ed.sel()
-        t = Text(no_wrap=True)
+        t = Text(no_wrap=True, overflow="crop")  # long lines must not fold, or rows stop matching screen lines
         for r in range(ed.lo, ed.hi + 1):
             tint = "on #3a3a00" if lo <= r <= hi else ("on #003a3a" if p.lock and p.lock[0] <= r <= p.lock[1] else "")
             t.append(f"{'>' if r == ed.row else ' '}{r + 1:3} ", style=tint)
@@ -81,7 +84,7 @@ class Code(Static, can_focus=True):
                 t.append(line, style=tint)
             t.append("\n")
         self.update(t)
-        self.call_after_refresh(self.parent.scroll_to_region, Region(0, ed.row - ed.lo, 1, 1), animate=False)  # keep the cursor visible
+        self.call_after_refresh(p.scroll_view, align)
 
     def on_key(self, e):
         if self.pane.key(e.key, e.character if e.is_printable else None):
@@ -120,6 +123,7 @@ class EditorPane(Vertical):
         self.lock = None  # (lo, hi) rows highlighted for the model, shown in teal
         self.live = self.busy_since = self.pending = None
         self.disk_hash = ""
+        self.z = False  # a "z" was just pressed, waiting for z / t / b
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="codewrap"):
@@ -147,8 +151,25 @@ class EditorPane(Vertical):
             asyncio.create_task(self.app.send(type="cancel", ref=self.ref))
 
     # --- editor ---
-    def redraw(self):
-        self.query_one(Code).draw()
+    def scroll_view(self, align=None, tries=20):
+        """Keep the cursor on screen, SCROLLOFF rows from either edge (like Vim); align is t / z / b to put it at the top / middle / bottom."""
+        wrap = self.query_one("#codewrap")
+        h, y, top = wrap.size.height, self.ed.row - self.ed.lo, round(wrap.scroll_y)
+        if h <= 0:
+            return
+        so = min(SCROLLOFF, (h - 1) // 2)
+        if align:
+            top = {"t": y, "z": y - h // 2, "b": y - h + 1}[align]
+        elif y < top + so:
+            top = y - so
+        elif y > top + h - 1 - so:
+            top = y - (h - 1 - so)
+        wrap.scroll_to(y=max(0, top), animate=False)
+        if tries and wrap.virtual_size.height < self.ed.hi - self.ed.lo + 1:  # the layout has not grown to the new text yet, so the scroll was clamped: redo it
+            self.set_timer(0.02, lambda: self.scroll_view(align, tries - 1))
+
+    def redraw(self, align=None):
+        self.query_one(Code).draw(align)
         ed = self.ed
         mode = "INSERT" if ed.mode == "insert" else "NORMAL"
         self.query_one("#vstatus", Static).update(Text(
@@ -162,8 +183,21 @@ class EditorPane(Vertical):
         if ed.mode == "normal" and key == "enter":
             self.query_one("#prompt").focus()
             return True
+        z, self.z = self.z, False
+        if ed.mode == "normal" and z and ch in ("z", "t", "b"):  # zz / zt / zb
+            self.redraw(ch)
+            return True
+        if ed.mode == "normal" and ch == "z":
+            self.z = True
+            return True
         if ed.mode == "normal" and ch in ("p", "P") and (sys_text := clip.paste()):
             ed.register[:] = sys_text.removesuffix("\n").split("\n")  # paste what is on the system clipboard (always as whole lines)
+        if ed.mode == "normal" and ch in ("/", "?"):
+            self.app.push_screen(SearchScreen(ch), lambda text: text is not None and self.find(text or self.app.last_search[0], 1 if ch == "/" else -1))
+            return True
+        if ed.mode == "normal" and ch in ("n", "N"):
+            self.find(self.app.last_search[0], self.app.last_search[1] * (1 if ch == "n" else -1))
+            return True
         handled = ed.key(key, ch)
         if ed.yanked is not None:
             ok = clip.copy(ed.yanked + "\n")  # linewise, like Vim: a trailing newline keeps blank lines intact
@@ -172,6 +206,15 @@ class EditorPane(Vertical):
         if handled:
             self.redraw()
         return handled
+
+    def find(self, pattern, d):
+        """Search for pattern in direction d (1 down, -1 up) and remember both for n / N."""
+        if not pattern:
+            return self.log_line(Text("No previous search. Press / or ? first.", style="yellow"))
+        self.app.last_search = (pattern, d)
+        if not self.ed.search(pattern, d):
+            self.log_line(Text(f"pattern not found: {pattern}", style="yellow"))
+        self.redraw()
 
     def load(self, path, text, disk_hash):
         self.path, self.disk_hash, self.lock = path, disk_hash, None
@@ -496,6 +539,9 @@ class SettingsScreen(ModalScreen):
             yield Static(Text("Failed attempts before you check a bad proposal. When the model has produced broken code this many times in a row, "
                               "its last attempt is handed to you to fix by hand. 1 means the very first bad proposal.", style=""))
             yield Slider(ATTEMPT_STOPS, self.app.settings["attempts"], id="attempts")
+            yield Static(Text("Anthropic API key, for the Claude (cloud) model. Enter checks and saves it in ~/.config/codeling/, not in settings.json.", style=""))
+            yield Input(load_key(), password=True, placeholder="sk-ant-...", id="key")
+            yield Static(Text(""), id="keystatus")
             yield Static(Text("Tab switches slider, Left/Right or click to change. Esc, F7 or Ctrl+, closes this.", style="dim"))
 
     def on_mount(self):
@@ -507,12 +553,53 @@ class SettingsScreen(ModalScreen):
             await self.app.apply_model(e.value)
             self.query_one("#think", Slider).set(self.app.settings["think"])
 
+    async def on_input_submitted(self, e):
+        e.stop()
+        why = await check_key(e.value)
+        if why == "invalid":
+            return self.query_one("#keystatus", Static).update(Text("The API refused that key; it was not saved.", style="bold red"))
+        save_key(e.value)
+        self.query_one("#keystatus", Static).update(Text("Saved." if why is None else "Saved, but Anthropic could not be reached to check it.", style="green"))
+        if self.app.settings["model"] in [m["id"] for m in CLOUD_MODELS]:
+            await self.app.send(type="model.use", cloud=self.app.settings["model"], key=e.value.strip())
+
+    def revert(self):  # the key popup was cancelled: the picker goes back to the model still in use
+        current = self.app.settings["model"]
+        ids = [m["id"] for m in models()]
+        self.shown = current if current in ids else ids[0]
+        self.query_one("#model", Select).value = self.shown
+
     def on_slider_changed(self, e):
         self.app.settings[e.slider.id] = e.value
         self.app.save_settings()
 
     def action_close(self):
         self.dismiss()
+
+
+class SearchScreen(ModalScreen):
+    """The / and ? popup. Enter searches (an empty line repeats the last pattern), Esc cancels. Dismisses with the text, or None."""
+    BINDINGS = [("escape", "cancel", "cancel")]
+
+    def __init__(self, prefix):
+        super().__init__()
+        self.prefix = prefix
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings"):
+            yield Static(Text("Search down (/)" if self.prefix == "/" else "Search up (?)", style="bold"))
+            yield Input(id="search", placeholder="regex or text")
+            yield Static(Text("Enter to search, then n / N for the next / previous match. Esc cancels.", style="dim"))
+
+    def on_mount(self):
+        self.query_one(Input).focus()
+
+    def on_input_submitted(self, e):
+        e.stop()
+        self.dismiss(e.value)
+
+    def action_cancel(self):
+        self.dismiss(None)
 
 
 class NameScreen(ModalScreen):
@@ -541,10 +628,35 @@ class NameScreen(ModalScreen):
         self.dismiss(None)
 
 
+class KeyScreen(ModalScreen):
+    """Asks for the Anthropic API key. Enter checks it with the API; Esc cancels. Dismisses with the key, or None."""
+    BINDINGS = [("escape", "cancel", "cancel")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings"):
+            yield Static(Text("Claude needs an Anthropic API key", style="bold"))
+            yield Input(password=True, placeholder="sk-ant-...", id="key")
+            yield Static(Text("Enter to check and save it (in ~/.config/codeling/), Esc to cancel.", style="dim"), id="keystatus")
+
+    def on_mount(self):
+        self.query_one(Input).focus()
+
+    async def on_input_submitted(self, e):
+        e.stop()
+        why = await check_key(e.value)
+        if why == "invalid":
+            return self.query_one("#keystatus", Static).update(Text("The API refused that key. Try again, or Esc to cancel.", style="bold red"))
+        save_key(e.value)
+        self.dismiss(e.value.strip())
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
 class CodelingApp(App):
     CSS = """
     #side {width: 24;} #files {height: 1fr;} #filebtns {height: 1;} #filebtns Button {min-width: 5; margin-right: 1;} #main {width: 1fr;}
-    #codewrap {height: 1fr;} #code {height: auto;}
+    #codewrap {height: 1fr;} #code {height: auto; text-wrap: nowrap; text-overflow: clip;}
     #vstatus {height: 1;}
     #log {height: 10; border: round gray;} Collapsible {padding: 0; margin: 0;}
     #promptrow {height: 3;} #prompt {width: 1fr;} #editmode {width: 18;} #stop {width: 8;} #force {width: 16;}
@@ -574,6 +686,7 @@ class CodelingApp(App):
         if self.settings["attempts"] not in ATTEMPT_STOPS:
             self.settings["attempts"] = 2
         self.register = []  # yanked lines, shared by every editor
+        self.last_search = ("", 1)  # (pattern, direction) of the last / or ?, for n and N
         self.panes: dict[str, EditorPane] = {}
 
     def compose(self) -> ComposeResult:
@@ -626,6 +739,8 @@ class CodelingApp(App):
             return self.main.log_line(Text(f"can't reach the daemon at {self.url}", style="bold red"))
         self.run_worker(self.listen())
         await self.send(type="files.get")
+        if self.settings["model"] in [m["id"] for m in CLOUD_MODELS]:  # the daemon starts on the local model; switch it, or ask for the key
+            await self.apply_model(self.settings["model"])
         self.set_interval(0.1, lambda: [p.tick() for p in list(self.panes.values())])
 
     async def apply_model(self, model_id):
@@ -633,6 +748,15 @@ class CodelingApp(App):
         entry = next((m for m in models() if m["id"] == model_id), None)
         if entry is None:
             return
+        if entry.get("cloud") and (not (key := load_key()) or await check_key(key) == "invalid"):  # no working key yet: ask for it
+            def got(k):
+                if k:
+                    asyncio.create_task(self.apply_model(model_id))
+                elif isinstance(self.screen, SettingsScreen):
+                    self.screen.revert()
+            return self.push_screen(KeyScreen(), got)
+        if self.ws:
+            await self.send(type="model.use", cloud=model_id if entry.get("cloud") else None, key=load_key() if entry.get("cloud") else None)
         self.settings["model"] = model_id
         if entry["thinks"] and self.settings["think"] == 0:
             self.settings["think"] = 1024  # a thinking model: thinking on

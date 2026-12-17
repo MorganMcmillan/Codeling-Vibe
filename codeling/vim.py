@@ -3,6 +3,9 @@ Highlighted lines (anchor..row) act as a visual-line selection: d deletes, c cha
 d and c never touch the register; p/P paste it below/above the selection. The window limits which rows can be seen and edited (used by tweak sub-views)."""
 
 
+import re
+
+
 def _cls(c):  # character class for w / e
     return 0 if c.isspace() else 1 if (c.isalnum() or c == "_") else 2
 
@@ -140,6 +143,22 @@ class Editor:
         if self.row != start:
             self.anchor = self.row
         self._fix()
+
+    def search(self, pattern, d=1):
+        """/ and ? (d=1 or -1): jump to the next match of the regex (plain text if it is not a valid regex), wrapping inside the window. Returns whether one was found."""
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            rx = re.compile(re.escape(pattern))
+        hits = [(r, m.start()) for r in range(self.lo, self.hi + 1) for m in rx.finditer(self.lines[r])]
+        after = [h for h in hits if (h > (self.row, self.col)) == (d > 0) and h != (self.row, self.col)]
+        if not (after or hits):
+            return False
+        r, c = (min(after) if d > 0 else max(after)) if after else (hits[0] if d > 0 else hits[-1])  # none further on: wrap around
+        self._goto(r)
+        self.col = c
+        self._fix()
+        return True
 
     # --- edits on the highlighted lines ---
     def _delete_rows(self, lo, hi):

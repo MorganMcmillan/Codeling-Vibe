@@ -22,6 +22,8 @@ from pathlib import Path
 
 import httpx
 
+from codeling.cloud import CLOUD_MODELS
+
 PKG_PARENT = Path(__file__).resolve().parent.parent  # the folder that holds the codeling package
 HF_CACHE = Path.home() / ".cache/huggingface/hub"
 DEFAULT_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
@@ -53,12 +55,12 @@ def models():
         smol = "smollm3" in f.lower()
         args = ["-m", f, "--jinja", *(["--chat-template-file", SMOLLM3_TEMPLATE] if smol else []), "-c", "8192"]
         out.append(dict(id=f, label=f"{repo}: {name}", args=args, thinks=smol))
-    return out
+    return out + CLOUD_MODELS
 
 
 def pick_model(model_id):
     entries = models()
-    return next((e for e in entries if e["id"] == model_id), entries[0])
+    return next((e for e in entries if e["id"] == model_id), next(e for e in entries if not e.get("cloud")))
 
 
 def llama_binary():
@@ -106,14 +108,17 @@ class Launcher:
         if binary is None:
             return [("model server not started: no llama-server found; set CODELING_LLAMA", "bold red")]
         entry = pick_model(self.model)
+        if entry.get("cloud"):
+            return [(f"using {entry['label']}; no local model server needed", "dim")]
         self._spawn("model", [*binary, *entry["args"], "--port", str(self.model_port)])
         return [(f"model server starting with {entry['label']}; it can take a while to load (log: {self.logs / 'model.log'})", "dim")]
 
     async def switch_model(self, model_id):
         """Restarts the model server we started with another model. A server we did not start is left alone."""
         self.model = model_id
+        cloud = pick_model(model_id).get("cloud")
         if (p := self.procs.get("model")) is None:
-            if is_up(self.model_port):
+            if is_up(self.model_port) and not cloud:
                 return [(f"can't switch models: the server on port {self.model_port} was not started by Codeling. Stop it, then restart Codeling.", "bold red")]
         else:
             self._kill(p)
