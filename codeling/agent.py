@@ -20,6 +20,10 @@ SYSTEMS = {
     "delete": "You delete code by calling delete_lines exactly once with first_text (one existing line copied exactly) and, for several lines, last_text. "
               "Do not write code in prose.",
 }
+BLOCK_SYSTEM = ("You edit Python code. Reply with the complete new version of the locked lines in ONE ```python code block, and nothing after it. "
+                "It must contain ALL the locked lines again, with your change applied and every unchanged line kept exactly (if the locked lines are empty, just write the new code). "
+                "The block is re-indented to fit, so only keep indentation consistent relative to its first line. Only the locked lines can change: do not add imports "
+                "that belong outside them, and use the names listed in the context (imports, constants, other functions) instead of inventing new ones.")
 THINK_NOTE = (" First think briefly: a few sentences on what the new code must do, and no more than that. "
               "Never write out the full code while thinking; when you know what to do, call the tool.")
 LINES_FROM_ONE = " Line numbers start at 1: the first line of a file is line 1, not 0."
@@ -137,14 +141,17 @@ def context(buffer, lock, header=12, outline=20):
     return f"Context from the rest of the file, read-only (you cannot change these lines; do not repeat them in an edit):\n{body}\n\n" if body else ""
 
 
-async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None):
+async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None, fmt="tool"):
     """Returns a proposal dict, or None. `buffer` is the editor's text (what the user sees, saved or not); `lock` is a locks.Lock.
     After `fail_limit` failed attempts in a row, if the last syntax-error draft exists it is returned with `malformed` set,
     so the user can fix it by hand instead of getting nothing. `force` is an asyncio.Event: when set, the model's thinking is cut short."""
     base_hash, strict = text_hash(buffer), lock.mode == "strict"
+    block = fmt == "block" and edit in ("replace", "insert")  # the model writes a code block and no tool call; the edit is made here, over the locked lines
+    shown = [] if block else tools
     code = "\n".join(await _lines(session, path, lock, buffer))
+    note = THINK_NOTE.replace("call the tool", "write the code block") if block else THINK_NOTE
     messages = [
-        {"role": "system", "content": ("" if think else "/no_think ") + SYSTEMS[edit] + LINES_FROM_ONE + (THINK_NOTE if think else "")},
+        {"role": "system", "content": ("" if think else "/no_think ") + (BLOCK_SYSTEM if block else SYSTEMS[edit]) + LINES_FROM_ONE + (note if think else "")},
         {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock) if ctx is None else ctx}Task: {prompt}"},
     ]
     fails, draft = 0, None
@@ -161,18 +168,26 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
 
         await emit(f"\n-- model call {step + 1} --\n", "stream", sub="step")
         force and force.clear()
-        msg = await model.chat(messages, tools, think=think, on_delta=on_delta)
+        msg = await model.chat(messages, shown, think=think, on_delta=on_delta)
         force and force.clear()
         if think:
             r = msg.get("reasoning_content")
             await emit(f"(thought for {len(r)} chars)" if r else "(the model skipped thinking)")
         calls = msg.get("tool_calls") or []
         if not calls and think and (msg.get("_finish") == "thinking_limit" or (msg.get("_finish") == "length" and msg.get("reasoning_content"))):
-            await emit("(thinking cut short; handing the model its notes and asking for the tool call)")  # thinking helped; now make it act
+            await emit(f"(thinking cut short; handing the model its notes and asking for the {'code block' if block else 'tool call'})")  # thinking helped; now make it act
             notes = (msg.get("reasoning_content") or "(none)")[-4000:]
-            msg = await model.chat(messages + [{"role": "user", "content": f"Your notes so far:\n{notes}\n\nThat is enough thinking. Call the tool now."}],
-                                   tools, think=False, on_delta=on_delta)
+            msg = await model.chat(messages + [{"role": "user", "content": f"Your notes so far:\n{notes}\n\nThat is enough thinking. " + ("Write the code block now." if block else "Call the tool now.")}],
+                                   shown, think=False, on_delta=on_delta)
             calls = msg.get("tool_calls") or []
+        if block:  # the code block is the edit: Codeling makes the edit_range call itself
+            if code := fenced_code(msg.get("content")):
+                calls = [{"id": "0", "function": {"name": "edit_range", "arguments": {"new_text": code}}}]
+            else:
+                fails += 1
+                await emit(f"no code block in the reply (finish_reason={msg.get('_finish')}, content={(msg.get('content') or '')[:300]!r})")
+                messages += [{"role": "assistant", "content": msg.get("content") or ""}, {"role": "user", "content": "There was no code block. Reply with the new code in one ```python block."}]
+                continue
         if not calls and (c := parse_text_call(msg.get("content"))):
             calls = [c]
         if not calls and think and (c := parse_text_call(msg.get("reasoning_content"))):  # thinking mode often writes the call inside its reasoning
@@ -203,10 +218,10 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
             if await handoff():
                 return draft
             continue
-        messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": [  # always the OpenAI shape: arguments is a JSON string
+        messages.append({"role": "assistant", "content": msg.get("content") or ""} if block else {"role": "assistant", "content": msg.get("content") or "", "tool_calls": [  # always the OpenAI shape: arguments is a JSON string
             {"id": call.get("id") or "0", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
         if name in EDIT_TOOLS:
-            if strict:  # the lock picks the file (and, for edit_range, the lines)
+            if strict or block:  # the lock picks the file (and, for edit_range, the lines); a code block carries no line numbers
                 args["path"] = path
                 if name == "edit_range":
                     args.update(start=lock.start, end=lock.end)
@@ -221,7 +236,7 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
             fails += 1
             draft = data.get("draft") or draft
             await emit(f"REJECTED {data['rejected']}: {data.get('detail', '')}")
-            raw = f"That edit was rejected: {data['rejected']}: {data.get('detail', '')}. Think about what went wrong, then call the tool again."  # the draft stays out of the context
+            raw = f"That edit was rejected: {data['rejected']}: {data.get('detail', '')}. Think about what went wrong, then " + ("reply with the corrected code block." if block else "call the tool again.")  # the draft stays out of the context
         else:
             raw = f"Tool result: {raw[:2000]}"
         messages.append({"role": "user", "content": raw})  # a user turn, not a tool message, so the template keeps thinking on

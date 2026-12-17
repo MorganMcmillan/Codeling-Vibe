@@ -65,6 +65,7 @@ async def running(tmp_path, model, size=(140, 50)):
     d = Daemon(root, model)
     async with websockets.serve(d.serve, "localhost", 0) as srv:
         app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json")
+        app.settings["format"] = "tool"  # these tests drive fake models that call tools
         async with app.run_test(size=size) as pilot:
             await pilot.pause(1)
             yield app, pilot, root, d
@@ -355,6 +356,7 @@ async def _stale(tmp_path, stamp):
         d.stamp = stamp  # as if the daemon had been started before the code changed
     async with websockets.serve(d.serve, "localhost", 0) as srv:
         app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json")
+        app.settings["format"] = "tool"  # these tests drive fake models that call tools
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause(1)
             yield app, pilot
@@ -442,7 +444,7 @@ async def test_settings_slider_sets_the_thinking_budget_and_it_reaches_the_model
         await pilot.press(*["right"] * 8)  # stops at the last value
         assert slider.value == 4096
         await pilot.press("home")
-        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0, "attempts": 2, "model": None}  # saved
+        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0, "attempts": 2, "model": None, "format": "tool"}  # saved
         await pilot.click("#think", offset=(2 * Slider.W + 1, 0))  # click the third stop
         assert slider.value == 512
         await pilot.press("end", "left")
@@ -620,3 +622,9 @@ async def test_settings_model_picker_switches_the_model_and_sets_a_fitting_think
         await wait(pilot, lambda: len(L.switched) == 2)
         assert app.settings["think"] == 0 and app.screen.query_one("#think").value == 0  # a model without thinking: the budget goes to 0
         assert any("switched to default" in str(w.render()) for w in app.main.query("#log Static"))
+
+
+def test_format_defaults_to_code_blocks_and_the_settings_file_can_switch_it_back(tmp_path):
+    assert CodelingApp("ws://localhost:1", settings_path=tmp_path / "none.json").settings["format"] == "block"
+    (tmp_path / "s.json").write_text('{"format": "tool"}')
+    assert CodelingApp("ws://localhost:1", settings_path=tmp_path / "s.json").settings["format"] == "tool"

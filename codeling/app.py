@@ -274,7 +274,7 @@ class EditorPane(Vertical):
         e.input.value = ""
         await self.start_live()
         await self.app.send(type="prompt", ref=self.ref, path=self.path, start=lo + 1, end=hi + 1, mode=self.mode, edit=self.edit, prompt=value,
-                            text=self.ed.text(), think=self.app.settings["think"], attempts=self.app.settings["attempts"])
+                            text=self.ed.text(), think=self.app.settings["think"], attempts=self.app.settings["attempts"], format=self.app.settings["format"])
 
     async def save(self):
         await self.app.send(type="file.save", ref=self.ref, path=self.path, text=self.ed.text(), disk_hash=self.disk_hash, source="user", summary="edit")
@@ -562,7 +562,7 @@ class CodelingApp(App):
     def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None):
         super().__init__()
         self.url, self.ws, self.settings_path, self.launcher, self.root = url, None, Path(settings_path), launcher, root
-        self.settings = {"think": 0, "attempts": 2, "model": None}  # think 0: the default model, Qwen, has no thinking mode; model None: the default
+        self.settings = {"think": 0, "attempts": 2, "model": None, "format": "block"}  # format: "block" (the model writes a code block) or "tool" (it calls edit_range); think 0: the default model, Qwen, has no thinking mode; model None: the default
         try:
             self.settings |= json.loads(self.settings_path.read_text())
         except (OSError, ValueError):

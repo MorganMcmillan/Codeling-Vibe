@@ -165,7 +165,8 @@ def import_problem(src: str, mod: str, files) -> str | None:
     if top in sys.stdlib_module_names or importlib.util.find_spec(top):
         return None
     near = sorted(f for f in files if f.rsplit("/", 1)[-1] == f"{top}.py")
-    return f"no module named '{mod}'" + (f"; this project has {near[0]}, import it as `{near[0][:-3].replace('/', '.')}` (or relatively, `.{top}`)" if near else "")
+    # an unknown name is probably a library the project has and Codeling's own environment lacks (pygame, numpy): only a project file of that name is evidence of a mistake
+    return f"no module named '{mod}'; this project has {near[0]}, import it as `{near[0][:-3].replace('/', '.')}` (or relatively, `.{top}`)" if near else None
 
 
 def _params(args: ast.arguments, drop_first=False) -> list:

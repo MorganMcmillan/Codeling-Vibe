@@ -402,3 +402,59 @@ async def test_context_modes_index_file_none_and_a_saved_file_shows_up_in_the_ne
     await until(ws, "no_proposal")
     assert "def newly_saved(x)" in UserSpy.seen  # picked up without any manual re-index
     srv.close()
+
+
+class Replies:
+    """Model with no tool calls: answers with these texts in turn, and remembers what it was offered and told."""
+    def __init__(self, *texts):
+        self.texts, self.tools_seen, self.messages_seen = list(texts), [], []
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.tools_seen.append(tools)
+        self.messages_seen.append(list(messages))  # a copy: the agent keeps appending to its list
+        return {"content": self.texts.pop(0)}
+
+
+BLOCK = dict(PROMPT, format="block")
+
+
+async def test_block_format_takes_the_code_block_as_the_edit_and_offers_no_tools(tmp_path):
+    model = Replies("Here you go:\n```python\ndef load_contacts():\n    return []\n```\nDone.")
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(BLOCK))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and m["new_text"] == "def load_contacts():\n    return []\n" and (m["start"], m["end"]) == (6, 13)  # the lock decides the lines
+    assert model.tools_seen == [[]] and "```python" in model.messages_seen[0][0]["content"] and "tool" not in model.messages_seen[0][0]["content"].lower()
+    srv.close()
+
+
+async def test_block_format_asks_again_when_there_is_no_block_and_reports_rejections_as_a_block_request(tmp_path):
+    model = Replies("I would change it to return an empty list.", "```python\ndef load_contacts(:\n```", "```python\ndef load_contacts():\n    return []\n```")
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(BLOCK | dict(attempts=3)))
+    m, seen = await until(ws, "proposal", "no_proposal", "error", limit=30)
+    assert m["type"] == "proposal" and not m["malformed"] and len(model.texts) == 0
+    assert "code block" in model.messages_seen[1][-1]["content"]  # the retry asks for a block
+    assert "rejected" in model.messages_seen[2][-1]["content"] and "code block" in model.messages_seen[2][-1]["content"] and "syntax_error" in model.messages_seen[2][-1]["content"]
+    srv.close()
+
+
+async def test_block_format_writes_a_whole_first_draft_into_an_empty_file(tmp_path):
+    draft = "import pygame\n\n\ndef main():\n    pygame.init()\n\n\nmain()\n"
+    model = Replies(f"```python\n{draft}```")
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "racing.py").write_text("")
+    await ws.send(json.dumps(dict(type="prompt", ref="r1", path="racing.py", start=1, end=1, mode="strict", edit="insert", format="block", prompt="make a game")))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal", m
+    assert m["new_text"] == draft and model.tools_seen == [[]]
+    srv.close()
+
+
+async def test_tool_format_is_still_the_default(tmp_path):
+    model = Fixed("edit_range", {"new_text": "def load_contacts():\n    return []\n"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and model.calls == 1
+    srv.close()

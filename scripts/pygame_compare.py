@@ -1,6 +1,6 @@
 """Same task, same model, same limits, two ways: through Codeling (insert_after tool call into an empty file) and as a plain chat (code block).
 usage: python scripts/pygame_compare.py OUTDIR URL REPS"""
-import asyncio, json, re, subprocess, sys, time, websockets
+import asyncio, json, os, re, subprocess, sys, time, websockets
 from pathlib import Path
 from codeling.agent import Model, fenced_code
 from codeling.daemon import Daemon
@@ -25,14 +25,14 @@ class Rec(Model):
         return msg
 
 
-async def codeling(work: Path, url):
+async def codeling(work: Path, url, fmt="tool"):
     work.mkdir(parents=True, exist_ok=True)
     (work / "racing.py").write_text("")
     m = Rec(url)
     d = Daemon(work, m)
     events = []
     async with websockets.serve(d.serve, "localhost", 0) as srv, websockets.connect(f"ws://localhost:{srv.sockets[0].getsockname()[1]}") as ws:
-        await ws.send(json.dumps(dict(type="prompt", ref="r", path="racing.py", start=1, end=1, mode="strict", edit="insert", think=THINK, attempts=2, context="none", prompt=TASK)))
+        await ws.send(json.dumps(dict(type="prompt", ref="r", path="racing.py", start=1, end=1, mode="strict", edit="insert", format=fmt, think=THINK, attempts=2, context="none", prompt=TASK)))
         while True:
             r = json.loads(await asyncio.wait_for(ws.recv(), 1800))
             if r["type"] == "event":
@@ -83,7 +83,9 @@ async def main(out: Path, url, reps):
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for i in range(1, reps + 1):
-        for arm, fn in (("codeling", codeling), ("plain", plain)):
+        arms = {"codeling": codeling, "block": lambda w, u: codeling(w, u, "block"), "plain": plain}
+        for arm in os.environ.get("ARMS", "codeling,plain").split(","):  # e.g. ARMS=block to add one arm to an earlier run
+            fn = arms[arm]
             work, t0 = out / f"{arm}_{i}", time.time()
             try:
                 status, events, thoughts = await fn(work, url)

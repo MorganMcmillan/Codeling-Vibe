@@ -239,7 +239,7 @@ def test_import_problem_names_the_right_module(tmp_path):
     assert ok("rpg/inventory.py", ".data") is None and ok("rpg/inventory.py", "rpg.data") is None and ok("app.py", "rpg") is None
     assert ok("rpg/inventory.py", "json") is None and ok("rpg/inventory.py", "textual.app") is None  # stdlib / installed
     assert "rpg/data.py" in ok("rpg/inventory.py", "data") and "`rpg.data`" in ok("rpg/inventory.py", "data")  # the usual slip
-    assert "no module named 'nothing_here'" in ok("app.py", "nothing_here")
+    assert ok("app.py", "pygame_not_installed_here") is None  # an unknown name is a library this environment lacks, not a mistake
     assert ok("rpg/inventory.py", "rpg.data.DIRECTIONS") and ok("rpg/inventory.py", ".missing")
     assert ok("rpg/inventory.py", ".") is None
 

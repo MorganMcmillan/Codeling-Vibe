@@ -128,8 +128,10 @@ class Daemon:
             if m.get("edit") == "ask":  # a question: answer it, never propose an edit
                 answer = await ask(self.model, session, m["prompt"], lock, m["path"], buffer, emit, think=m.get("think", False), force=force, ctx=ctx)
                 return await send(type="answer", ref=ref, text=answer or "(the model gave no answer)")
-            p = await run_agent(self.model, session, tools[m["mode"], m.get("edit", "replace")], m["prompt"], lock, m["path"], buffer, emit,
-                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx)
+            fmt = m.get("format", "tool")  # "block": the model replies with a code block and Codeling makes the edit_range call (replace and insert modes)
+            kind = "replace" if fmt == "block" and m.get("edit", "replace") in ("replace", "insert") else m.get("edit", "replace")
+            p = await run_agent(self.model, session, tools[m["mode"], kind], m["prompt"], lock, m["path"], buffer, emit,
+                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx, fmt=fmt)
             await (send(type="proposal", ref=ref, **p) if p else send(type="no_proposal", ref=ref))
         except asyncio.CancelledError:
             await send(type="cancelled", ref=ref)
