@@ -180,6 +180,7 @@ class Editor:
         return self._insert_key(key, char) if self.mode == "insert" else self._normal_key(key, char)
 
     def _normal_key(self, key, char):
+        """Processes a key in normal mode"""
         ch = char or key
         lo, hi = self.sel()
         if key in ("up", "shift+up") or ch in ("k", "K"):  # shift+k arrives as the character "K"
