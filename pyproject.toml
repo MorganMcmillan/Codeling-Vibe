@@ -16,3 +16,4 @@ dependencies = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 pythonpath = ["."]
+testpaths = ["tests"]  # scripts/rpg/tests are the experiment's hidden tests; the harness runs them

@@ -8,7 +8,8 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from codeling.locks import Lock, Rejection, as_dict, edit_range as _edit_range, text_hash
+from codeling.index import Index, bad_call, import_name_problem, import_problem
+from codeling.locks import Lock, Rejection, as_dict, edit_range as _locks_edit_range, text_hash
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 AUDIT = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / ".codeling-audit.jsonl"
@@ -70,6 +71,18 @@ def tool(fn):
     return w
 
 
+INDEX = Index()
+
+
+def _edit_range(path, *args, **kw):
+    """edit_range plus the import and call checks against this project's files and index."""
+    files = {str(p.relative_to(ROOT)) for p in py_files()}
+    INDEX.update(ROOT)  # incremental: only changed files are parsed
+    return _locks_edit_range(path, *args, import_check=lambda mod: import_problem(path, mod, files),
+                             defined_in=lambda name: INDEX.import_line(name, path),
+                             call_check=lambda text, a, b: import_name_problem(path, text, a, b, INDEX) or bad_call(path, text, a, b, INDEX), **kw)
+
+
 @tool
 def find_files(pattern: str = "*.py") -> str:
     """List files in the project matching a glob such as *.py."""
@@ -125,6 +138,11 @@ def insert_after(path: str, inserts: list[dict], base_hash: str = "", mode: str 
     lo, hi = (lock_start, lock_end) if lock_start else (1, len(ls))  # search only inside the lock
     if not inserts:
         raise Rejection("bad_range", "inserts is empty")
+    if all(not ls[i - 1].strip() for i in range(lo, min(hi, len(ls)) + 1)):  # an empty file, or only blank lines locked: nothing to anchor on, so the text goes there
+        new = "\n".join(textwrap.dedent(str(it.get("new_text", ""))).strip("\n") for it in inserts) + "\n"
+        lock = Lock(lock_start, lock_end, mode) if lock_start else None
+        prop = _edit_range(path, text, lo, max(lo, min(hi, len(ls))), new, base_hash, mode, lock, ("*.py", "docs/*"))
+        return json.dumps({"proposal": as_dict(prop)})
     add: dict[int, str] = {}
     for it in inserts:
         after = str(it.get("after_text", ""))

@@ -6,23 +6,23 @@ import asyncio
 import difflib
 import json
 import sys
-from pathlib import Path
 import time
 import uuid
+from pathlib import Path
 
 from rich.syntax import Syntax
 from rich.text import Text
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Region
-from textual.screen import ModalScreen
 from textual.binding import Binding
 from textual.message import Message
-from textual.app import SystemCommand
-from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionList, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionList, Select, Static
 from websockets.asyncio.client import connect
 
 from codeling import clip
+from codeling.launch import Launcher, models
 from codeling.locks import apply_lines
 from codeling.version import code_stamp
 from codeling.vim import Editor
@@ -130,7 +130,7 @@ class EditorPane(Vertical):
             yield HistoryInput(placeholder="Tell the model what to change in the highlighted lines, Enter to send (Up/Down: history, Esc: back to editor)", id="prompt")
             yield Button("Force output", id="force", variant="warning")
             yield Button("Stop", id="stop", variant="error")
-            yield Button(f"Edit: {self.edit.upper()}", id="editmode")
+            yield Button(self.edit_label(), id="editmode")
 
     def on_mount(self):
         self.app.panes[self.ref] = self
@@ -191,9 +191,12 @@ class EditorPane(Vertical):
         self.mode = "highlight" if self.mode == "strict" else "strict"
         self.redraw()
 
-    def cycle_edit(self):  # like Vim modes: restrict which kind of edit the model may make
-        self.edit = {"replace": "insert", "insert": "delete", "delete": "replace"}[self.edit]
-        self.query_one("#editmode", Button).label = f"Edit: {self.edit.upper()}"
+    def edit_label(self):
+        return "ASK" if self.edit == "ask" else f"Edit: {self.edit.upper()}"
+
+    def cycle_edit(self):  # like Vim modes: restrict which kind of edit the model may make; ask means no edit at all
+        self.edit = {"replace": "insert", "insert": "delete", "delete": "ask", "ask": "replace"}[self.edit]
+        self.query_one("#editmode", Button).label = self.edit_label()
         self.redraw()
 
     def on_button_pressed(self, e):
@@ -210,8 +213,10 @@ class EditorPane(Vertical):
     # --- log ---
     def log_line(self, s):  # s: a Text (any content) or a str of trusted markup written in this file; never put model/tool/git text in a str
         log = self.query_one("#log")
+        follow = log.scroll_y >= log.max_scroll_y - 1  # only follow the output if the user has not scrolled up
         log.mount(Static(s))
-        log.scroll_end(animate=False)
+        if follow:
+            log.scroll_end(animate=False)
 
     async def start_live(self):
         """A dropdown at the end of the log: its title is the spinner, its body is the model's output as it streams in."""
@@ -229,9 +234,11 @@ class EditorPane(Vertical):
             return
         style = {"thinking": "dim italic", "tool": "cyan", "step": "bold dim"}.get(sub, "")
         self.live_text.append(text, style=style)
+        log = self.query_one("#log")
+        follow = log.scroll_y >= log.max_scroll_y - 1
         self.live_view.update(self.live_text)
-        if not self.live.collapsed:
-            self.query_one("#log").scroll_end(animate=False)
+        if follow and not self.live.collapsed:
+            log.scroll_end(animate=False)
 
     def end_live(self, stopped=False):
         if self.live is not None:
@@ -267,19 +274,21 @@ class EditorPane(Vertical):
         e.input.value = ""
         await self.start_live()
         await self.app.send(type="prompt", ref=self.ref, path=self.path, start=lo + 1, end=hi + 1, mode=self.mode, edit=self.edit, prompt=value,
-                            text=self.ed.text(), think=self.app.settings["think"])
+                            text=self.ed.text(), think=self.app.settings["think"], attempts=self.app.settings["attempts"])
 
     async def save(self):
         await self.app.send(type="file.save", ref=self.ref, path=self.path, text=self.ed.text(), disk_hash=self.disk_hash, source="user", summary="edit")
 
     async def receive(self, m):
         t = m["type"]
-        if t in ("proposal", "no_proposal", "error", "cancelled"):
+        if t in ("proposal", "no_proposal", "error", "cancelled", "answer"):
             self.end_live(stopped=t == "cancelled")
         if t == "stream":
             self.live_append(m["sub"], m["text"])
         elif t == "event":
             self.log_line(Text(m["text"], style="dim"))
+        elif t == "answer":
+            self.log_line(Text.assemble(("model: ", "bold cyan"), m["text"]))
         elif t == "no_proposal":
             self.log_line(Text("no proposal produced", style="yellow"))
         elif t == "cancelled":
@@ -418,6 +427,7 @@ class EditorScreen(ModalScreen):
 
 
 THINK_STOPS = (0, 256, 512, 1024, 2048, 4096)  # token budget for the model's thinking; 0 = off
+ATTEMPT_STOPS = (1, 2, 3, 4, 5)  # failed attempts in a row before a bad (syntax-error) proposal is handed over to be fixed by hand
 
 
 class Slider(Static, can_focus=True):
@@ -446,6 +456,10 @@ class Slider(Static, can_focus=True):
             labels.append(("off" if s == 0 else str(s)).ljust(self.W), style="bold" if on else "dim")
         return Text("\n").join([track, labels])
 
+    def set(self, value):  # from code: no Changed message
+        self.i = self.stops.index(value)
+        self.refresh()
+
     def pick(self, i):
         i = max(0, min(len(self.stops) - 1, i))
         if i != self.i:
@@ -471,16 +485,30 @@ class SettingsScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
             yield Static(Text("Settings", style="bold"))
+            choices = [(m["label"], m["id"]) for m in models()]
+            current = self.app.settings["model"]
+            yield Static(Text("Model. Switching restarts the model server that Codeling started; it can take a while to load.", style=""))
+            self.shown = current if current in [c[1] for c in choices] else choices[0][1]  # what the picker starts on; opening settings must not "change" it
+            yield Select(choices, value=self.shown, allow_blank=False, id="model")
             yield Static(Text("Thinking budget (tokens). The model reasons before it acts; you can read it in the \"model is working\" dropdown. "
                               "More is slower, and a small model often rambles. Past the budget it is cut off and told to act. 0 turns thinking off.", style=""))
             yield Slider(THINK_STOPS, self.app.settings["think"], id="think")
-            yield Static(Text("Left/Right or click to change. Esc, F7 or Ctrl+, closes this.", style="dim"))
+            yield Static(Text("Failed attempts before you check a bad proposal. When the model has produced broken code this many times in a row, "
+                              "its last attempt is handed to you to fix by hand. 1 means the very first bad proposal.", style=""))
+            yield Slider(ATTEMPT_STOPS, self.app.settings["attempts"], id="attempts")
+            yield Static(Text("Tab switches slider, Left/Right or click to change. Esc, F7 or Ctrl+, closes this.", style="dim"))
 
     def on_mount(self):
         self.query_one("#think").focus()
 
+    async def on_select_changed(self, e):
+        if e.select.id == "model" and e.value != self.shown:
+            self.shown = e.value
+            await self.app.apply_model(e.value)
+            self.query_one("#think", Slider).set(self.app.settings["think"])
+
     def on_slider_changed(self, e):
-        self.app.settings["think"] = e.value
+        self.app.settings[e.slider.id] = e.value
         self.app.save_settings()
 
     def action_close(self):
@@ -531,10 +559,10 @@ class CodelingApp(App):
                 ("ctrl+s", "save", "save"), ("f6", "stop", "stop model"), ("f8", "force", "force output"),
                 ("f7", "settings", "settings"), Binding("ctrl+comma", "settings", "settings", show=False)]  # ctrl+, only reaches terminals that report it; F7 always works
 
-    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json"):
+    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None):
         super().__init__()
-        self.url, self.ws, self.settings_path = url, None, Path(settings_path)
-        self.settings = {"think": 1024}  # the model should think before every edit; the settings menu can turn it off
+        self.url, self.ws, self.settings_path, self.launcher, self.root = url, None, Path(settings_path), launcher, root
+        self.settings = {"think": 0, "attempts": 2, "model": None}  # think 0: the default model, Qwen, has no thinking mode; model None: the default
         try:
             self.settings |= json.loads(self.settings_path.read_text())
         except (OSError, ValueError):
@@ -542,7 +570,9 @@ class CodelingApp(App):
         if isinstance(self.settings["think"], bool):  # older settings files had an on/off switch
             self.settings["think"] = 1024 if self.settings["think"] else 0
         if self.settings["think"] not in THINK_STOPS:
-            self.settings["think"] = 1024
+            self.settings["think"] = 0
+        if self.settings["attempts"] not in ATTEMPT_STOPS:
+            self.settings["attempts"] = 2
         self.register = []  # yanked lines, shared by every editor
         self.panes: dict[str, EditorPane] = {}
 
@@ -581,14 +611,50 @@ class CodelingApp(App):
     async def on_mount(self):
         for b in self.query("#filebtns Button"):
             b.can_focus = False
-        self.ws = await connect(self.url)
+        if self.launcher:  # start the daemon and the model server for the project folder, unless they are already running
+            self.launcher.model = self.settings["model"]
+            for msg, style in await self.launcher.start():
+                self.main.log_line(Text(msg, style=style))
+            self.run_worker(self.watch_model())
+        for _ in range(100):  # the daemon may still be starting
+            try:
+                self.ws = await connect(self.url)
+                break
+            except OSError:
+                await asyncio.sleep(0.2)
+        else:
+            return self.main.log_line(Text(f"can't reach the daemon at {self.url}", style="bold red"))
         self.run_worker(self.listen())
         await self.send(type="files.get")
         self.set_interval(0.1, lambda: [p.tick() for p in list(self.panes.values())])
 
+    async def apply_model(self, model_id):
+        """The user picked a model in settings: remember it, set a sensible thinking budget for it, and restart our model server with it."""
+        entry = next((m for m in models() if m["id"] == model_id), None)
+        if entry is None:
+            return
+        self.settings["model"] = model_id
+        if entry["thinks"] and self.settings["think"] == 0:
+            self.settings["think"] = 1024  # a thinking model: thinking on
+        elif not entry["thinks"]:
+            self.settings["think"] = 0  # no thinking mode: the budget would do nothing
+        self.save_settings()
+        if self.launcher:
+            for msg, style in await self.launcher.switch_model(model_id):
+                self.main.log_line(Text(msg, style=style))
+            self.run_worker(self.watch_model())
+
+    async def watch_model(self):
+        if "model" not in self.launcher.procs:  # one that was already running: nothing to wait for
+            return
+        why = await self.launcher.model_ready()
+        self.main.log_line(Text("model server ready" if why is None else why, style="green" if why is None else "bold red"))
+
     async def on_unmount(self):
         if self.ws:
             await self.ws.close()  # say goodbye properly; otherwise the daemon sees the socket vanish
+        if self.launcher:
+            self.launcher.stop()  # only what it started
 
     async def send(self, **m):
         await self.ws.send(json.dumps(m))
@@ -637,6 +703,8 @@ class CodelingApp(App):
             m = json.loads(raw)
             t = m["type"]
             if t == "hello":
+                if self.root and Path(m.get("root", self.root)).resolve() != Path(self.root).resolve():
+                    self.main.log_line(Text(f"This daemon serves {m['root']}, not {self.root}. Edits would go to the wrong folder: stop it and restart.", style="bold red"))
                 if m["stamp"] != code_stamp():
                     self.main.log_line(Text("The daemon is running older code than what is on disk. Restart it "
                                             "(Ctrl+C, then rerun python -m codeling.daemon ...), or new features will silently not work.", style="bold red"))
@@ -661,5 +729,14 @@ class CodelingApp(App):
                 self.main.log_line(Text(m["text"], style="red"))
 
 
+def main():
+    """python -m codeling.app [PROJECT_DIR]: starts the daemon and the model server for PROJECT_DIR (default: the current directory), then the UI."""
+    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    if not root.is_dir():
+        sys.exit(f"{root} is not a folder")
+    launcher = Launcher(root)
+    CodelingApp(f"ws://localhost:{launcher.daemon_port}", launcher=launcher, root=root).run()
+
+
 if __name__ == "__main__":
-    CodelingApp(sys.argv[1] if len(sys.argv) > 1 else "ws://localhost:8765").run()
+    main()

@@ -8,6 +8,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import tempfile
 from fnmatch import fnmatch
 from pathlib import Path
@@ -17,7 +18,8 @@ import websockets
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from codeling.agent import HIDDEN, STRICT_HIDDEN, Model, run_agent, to_openai
+from codeling.agent import HIDDEN, STRICT_HIDDEN, Model, ask, run_agent, to_openai
+from codeling.index import Index
 from codeling.locks import Lock, text_hash
 from codeling.version import code_stamp
 
@@ -29,6 +31,8 @@ class Daemon:
         self.root, self.model = Path(root).resolve(), model
         self.audit = Path(tempfile.mkdtemp()) / "audit.jsonl"
         self.stamp = code_stamp()  # taken at startup: tells a frontend if this process predates the code on disk
+        self.index = Index()  # in memory: rebuilt from the files, never written into the project
+        self.index_lock = threading.Lock()
         self.forces: dict[str, asyncio.Event] = {}  # per running prompt: set = "stop thinking and act now"
         self.tasks: dict[str, asyncio.Task] = {}  # running prompts by ref, so they can be cancelled
 
@@ -66,7 +70,7 @@ class Daemon:
         return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*.py") if ".venv" not in p.parts)
 
     async def serve(self, ws):
-        await ws.send(json.dumps({"type": "hello", "stamp": self.stamp}))
+        await ws.send(json.dumps({"type": "hello", "stamp": self.stamp, "root": str(self.root)}))
         params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(self.root), str(self.audit)])
         async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
             await session.initialize()
@@ -101,6 +105,15 @@ class Daemon:
                 for t in self.tasks.values():
                     t.cancel()
 
+    def context(self, m, lock, buffer):
+        """What the model sees besides the selected lines: "index" (default, the project index), "file" (this file only) or "none"."""
+        kind = m.get("context", "index")
+        if kind == "index":
+            with self.index_lock:
+                self.index.update(self.root)  # incremental: only files whose content changed are parsed
+                return self.index.context_for(m["path"], buffer, lock.start, lock.end, m["prompt"])
+        return "" if kind == "none" else None  # None: the agent's own same-file block
+
     async def prompt(self, m, session, tools, send):
         ref = m["ref"]
         self.forces[ref] = force = asyncio.Event()
@@ -111,8 +124,12 @@ class Daemon:
         try:
             lock = Lock(m["start"], m["end"], m["mode"])
             buffer = m.get("text") or self.safe(m["path"]).read_text()  # the editor buffer, saved or not
+            ctx = await asyncio.to_thread(self.context, m, lock, buffer)
+            if m.get("edit") == "ask":  # a question: answer it, never propose an edit
+                answer = await ask(self.model, session, m["prompt"], lock, m["path"], buffer, emit, think=m.get("think", False), force=force, ctx=ctx)
+                return await send(type="answer", ref=ref, text=answer or "(the model gave no answer)")
             p = await run_agent(self.model, session, tools[m["mode"], m.get("edit", "replace")], m["prompt"], lock, m["path"], buffer, emit,
-                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force)
+                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx)
             await (send(type="proposal", ref=ref, **p) if p else send(type="no_proposal", ref=ref))
         except asyncio.CancelledError:
             await send(type="cancelled", ref=ref)

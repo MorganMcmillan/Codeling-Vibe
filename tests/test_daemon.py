@@ -2,10 +2,11 @@ import asyncio
 import json
 import shutil
 
+import pytest
 import websockets
 
 from codeling.daemon import Daemon
-from codeling.locks import text_hash
+from codeling.locks import apply_lines, text_hash
 
 
 class Fixed:
@@ -262,7 +263,7 @@ async def test_the_model_is_given_the_context_in_its_first_message(tmp_path):
     root, d, srv, ws = await session(tmp_path, Spy())
     await ws.send(json.dumps(PROMPT | dict(start=16, end=26)))
     await until(ws, "no_proposal")
-    assert 'DB = "contacts.json"' in Spy.first and "def find_contact(name):" in Spy.first and Spy.first.rstrip().endswith("Task: " + PROMPT["prompt"])
+    assert 'DB = "contacts.json"' in Spy.first and "def find_contact(name)" in Spy.first and Spy.first.rstrip().endswith("Task: " + PROMPT["prompt"])
     srv.close()
 
 
@@ -300,4 +301,104 @@ async def test_rename_file_and_it_is_committed_when_in_a_git_repo(tmp_path):
                       (dict(path="people.py", new_path="../x.py"), "not_allowed_path"), (dict(path="../x.py", new_path="y.py"), "not_allowed_path")]:
         m = await error_for(ws, type="file.rename", **args)
         assert m["type"] == "error" and why in m["text"], (args, m)
+    srv.close()
+
+
+@pytest.mark.parametrize("buffer", ["", "\n"])  # a file with no bytes, and the editor's view of it (one blank line)
+@pytest.mark.parametrize("edit,tool,args", [("insert", "insert_after", {"inserts": [{"after_text": "", "new_text": "print('hi')"}]}),
+                                            ("insert", "insert_after", {"inserts": [{"new_text": "print('hi')"}]}),  # no anchor at all
+                                            ("replace", "edit_range", {"new_text": "print('hi')\n"})])
+async def test_the_model_can_write_into_an_empty_file(tmp_path, buffer, edit, tool, args):
+    root, d, srv, ws = await session(tmp_path, Fixed(tool, args))
+    (root / "empty.py").write_text("")
+    await ws.send(json.dumps(PROMPT | dict(path="empty.py", start=1, end=1, edit=edit, text=buffer)))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and m["new_text"] == "print('hi')\n" and not m["malformed"]
+    cur = (root / "empty.py").read_text()
+    await ws.send(json.dumps(dict(type="file.save", ref="r1", path="empty.py", text=apply_lines(buffer, m["start"], m["end"], m["new_text"]),
+                                  disk_hash=text_hash(cur), source="proposal", summary="x")))
+    await until(ws, "saved")
+    assert (root / "empty.py").read_text() == "print('hi')\n"
+    srv.close()
+
+
+async def test_ask_mode_gets_no_tools_and_returns_an_answer(tmp_path):
+    class Answer:
+        seen = None
+
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            Answer.seen = (tools, messages[0]["content"], messages[1]["content"])
+            return {"content": "  It returns [] when the file is missing.  "}
+
+    root, d, srv, ws = await session(tmp_path, Answer())
+    before = (root / "contacts.py").read_text()
+    await ws.send(json.dumps(PROMPT | dict(edit="ask", prompt="what happens on error?")))
+    m, _ = await until(ws, "answer", "proposal", "no_proposal", "error")
+    assert m["type"] == "answer" and m["text"] == "It returns [] when the file is missing."
+    tools, system, user = Answer.seen
+    assert tools == [] and "Line numbers start at 1" in system and "Question: what happens on error?" in user and "def load_contacts" in user
+    assert (root / "contacts.py").read_text() == before
+    srv.close()
+
+
+async def test_attempts_setting_hands_over_the_first_bad_proposal(tmp_path):
+    bad = {"new_text": "def load_contacts(:\n"}
+    for attempts, want_calls in ((1, 1), (3, 3)):  # how many failed tries before the broken draft is handed over
+        m = Fixed("edit_range", bad)
+        root, d, srv, ws = await session(tmp_path / str(attempts), m)
+        await ws.send(json.dumps(PROMPT | dict(attempts=attempts)))
+        r, _ = await until(ws, "proposal", "no_proposal", "error")
+        assert r["type"] == "proposal" and r["malformed"] and m.calls == want_calls, (attempts, m.calls)
+        srv.close()
+
+
+async def test_a_code_block_instead_of_a_tool_call_is_used_as_the_replacement_in_replace_mode_only(tmp_path):
+    from codeling.agent import fenced_code
+    assert fenced_code("Sure:\n```python\ndef f():\n    return 1\n```\nDone") == "def f():\n    return 1\n"
+    assert fenced_code("no code here") is None and fenced_code("```\n```") is None
+    pretend = '```\n{\n  "name": "edit_range",\n  "arguments": {\n    "new_text": """\ndef f():\n    return 2\n"""\n  }\n}\n```'  # what Qwen wrote: a tool call inside a fence
+    assert fenced_code(pretend) == "def f():\n    return 2\n"  # never the JSON itself, which happens to be valid Python
+    assert fenced_code('```json\n{"name": "edit_range", "arguments": {}}\n```') is None
+
+    class Prose:
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            return {"content": "```\ndef load_contacts():\n    return []\n```"}
+
+    root, d, srv, ws = await session(tmp_path, Prose())
+    await ws.send(json.dumps(PROMPT))
+    m, seen = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and "return []" in m["new_text"] and any("code block" in x.get("text", "") for x in seen if x["type"] == "event")
+    await ws.send(json.dumps(PROMPT | dict(edit="insert", ref="r2")))  # inserting needs anchors: a block is no use there
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "no_proposal"
+    srv.close()
+
+
+class UserSpy:
+    seen = ""
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        UserSpy.seen = messages[1]["content"]
+        return {"content": "nope"}
+
+
+async def test_context_modes_index_file_none_and_a_saved_file_shows_up_in_the_next_prompt(tmp_path):
+    root, d, srv, ws = await session(tmp_path, UserSpy())
+    (root / "zoo.py").write_text("def feed_zebra(food, amount=1):\n    '''Feed the zebra.'''\n    return amount\n")  # a file the open one knows nothing about
+    ask = lambda **kw: ws.send(json.dumps(PROMPT | {"prompt": "feed the zebra"} | kw))
+    await ask()  # default: the project index
+    await until(ws, "no_proposal")
+    assert "def feed_zebra(food, amount=1)" in UserSpy.seen and "zoo.py" in UserSpy.seen
+    await ask(context="file")
+    await until(ws, "no_proposal")
+    assert "feed_zebra" not in UserSpy.seen and "Other definitions" in UserSpy.seen  # today's same-file block
+    await ask(context="none")
+    await until(ws, "no_proposal")
+    assert "feed_zebra" not in UserSpy.seen and "Other definitions" not in UserSpy.seen and "Context from" not in UserSpy.seen
+    text = (root / "contacts.py").read_text()
+    await ws.send(json.dumps(dict(type="file.save", ref="s", path="contacts.py", text=text + "\n\ndef newly_saved(x):\n    return x\n", disk_hash=text_hash(text), source="user")))
+    await until(ws, "saved")
+    await ask(prompt="newly_saved", start=6, end=13)
+    await until(ws, "no_proposal")
+    assert "def newly_saved(x)" in UserSpy.seen  # picked up without any manual re-index
     srv.close()

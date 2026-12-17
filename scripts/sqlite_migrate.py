@@ -1,10 +1,12 @@
-"""Goal run: migrate sample_project/contacts.py from a JSON file to SQLite, one locked region at a time, thinking on.
-Usage: PYTHONPATH=. uv run python scripts/sqlite_migrate.py WORKDIR [MODEL_URL]
+"""Goal run: migrate sample_project/contacts.py from a JSON file to SQLite, one locked region at a time, thinking budget from THINK.
+Usage: [THINK=0] PYTHONPATH=. uv run python scripts/sqlite_migrate.py WORKDIR [MODEL_URL]
 Prints each step's events, then runs the migrated module for real and checks it."""
 import ast, asyncio, json, os, shutil, subprocess, sys, tempfile, websockets
 from codeling.agent import Model
 from codeling.daemon import Daemon
 from codeling.locks import apply_lines, text_hash
+
+THINK = int(os.environ.get("THINK", "0"))  # thinking budget in tokens; 0 (default) for a model without a thinking mode, such as Qwen
 
 STEPS = [  # (what to lock, prompt) -- written the way a person would, not tuned for the model
     ("header", "Switch this from JSON to SQLite: import sqlite3 instead of json, and make DB the filename contacts.db."),
@@ -34,7 +36,7 @@ async def main(work, url):
             cur = (d.root / "contacts.py").read_text()
             start, end = region(cur, what)
             print(f"\n=== {what} lines {start}-{end}: {prompt}")
-            await ws.send(json.dumps(dict(type="prompt", ref="r", path="contacts.py", start=start, end=end, mode="strict", edit="replace", think=True, prompt=prompt)))
+            await ws.send(json.dumps(dict(type="prompt", ref="r", path="contacts.py", start=start, end=end, mode="strict", edit="replace", think=THINK, prompt=prompt)))
             think_chars = 0
             while True:
                 m = json.loads(await asyncio.wait_for(ws.recv(), 900))

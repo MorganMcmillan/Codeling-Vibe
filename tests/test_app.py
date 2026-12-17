@@ -168,6 +168,7 @@ async def test_stop_button_and_key(tmp_path):
 async def test_force_output_button_and_key_cut_thinking_short(tmp_path):
     m = Thinker()
     async with running(tmp_path, m) as (app, pilot, root, d):
+        app.settings["think"] = 1024  # thinking is off by default now (the default model has no thinking mode)
         await open_file(app, pilot)
         await prompt(app, pilot, "go")
         await wait(pilot, lambda: d.tasks and app.main.live_text.plain.count("hmm") > 1)
@@ -293,7 +294,7 @@ async def test_edit_mode_button_and_history(tmp_path):
         await pilot.press("f5")  # insert -> delete (works from the prompt too)
         await prompt_typed(app, pilot, "second")
         await wait(pilot, lambda: rec.tools == {"delete_lines"})
-        await pilot.press("f5")  # delete -> replace
+        await pilot.press("f5", "f5")  # delete -> ask -> replace
         p = app.query_one("#prompt")
         await pilot.press(*"draft")
         await pilot.press("up")
@@ -431,29 +432,29 @@ async def test_settings_slider_sets_the_thinking_budget_and_it_reaches_the_model
         await open_file(app, pilot)
         await prompt(app, pilot, "one")
         await wait(pilot, lambda: rec.tools)
-        assert rec.think == 1024  # the default budget
+        assert rec.think == 0  # off by default
         await pilot.press("f7")
         await wait(pilot, lambda: isinstance(app.screen, SettingsScreen))
         slider = app.screen.query_one("#think")
-        assert slider.value == 1024
+        assert slider.value == 0
         await pilot.press("right")
-        assert (slider.value, app.settings["think"]) == (2048, 2048)
-        await pilot.press("right", "right")  # stops at the last value
+        assert (slider.value, app.settings["think"]) == (256, 256)
+        await pilot.press(*["right"] * 8)  # stops at the last value
         assert slider.value == 4096
         await pilot.press("home")
-        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0}  # saved
+        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0, "attempts": 2, "model": None}  # saved
         await pilot.click("#think", offset=(2 * Slider.W + 1, 0))  # click the third stop
         assert slider.value == 512
         await pilot.press("end", "left")
         assert slider.value == 2048
-        await pilot.press("home")
+        await pilot.click("#think", offset=(2 * Slider.W + 1, 0))  # back to 512 for the real check below
         await pilot.press("ctrl+comma")  # the other shortcut closes it again
         await wait(pilot, lambda: not isinstance(app.screen, SettingsScreen))
         await pilot.press("escape")  # focus is on the prompt after the earlier send; Esc returns to the editor
         rec.tools = None
         await prompt(app, pilot, "two")
         await wait(pilot, lambda: rec.tools)
-        assert rec.think == 0  # off: the daemon does not ask the model to think
+        assert rec.think == 512  # the budget reaches the model
         await pilot.press("f7")
         await pilot.press("escape")  # and Esc closes the menu too
         await wait(pilot, lambda: not isinstance(app.screen, SettingsScreen))
@@ -467,7 +468,7 @@ async def test_settings_are_loaded_on_start(tmp_path):
         await wait(pilot, lambda: isinstance(app.screen, SettingsScreen))
         assert app.screen.query_one("#think").value == 512
     for name, text, want in [("old_off", '{"think": false}', 0), ("old_on", '{"think": true}', 1024),  # the old on/off switch
-                             ("odd", '{"think": 77}', 1024), ("bad", "{not json", 1024)]:  # unknown value / damaged file: default
+                             ("odd", '{"think": 77}', 0), ("bad", "{not json", 0)]:  # unknown value / damaged file: default
         (tmp_path / name).mkdir()
         (tmp_path / name / "settings.json").write_text(text)
         async with running(tmp_path / name, Rec()) as (app, pilot, root, d):
@@ -528,3 +529,94 @@ async def test_palette_offers_new_file_and_rename_file(tmp_path):
         await wait(pilot, lambda: isinstance(app.screen, NameScreen))
         await pilot.press(*"fromcmd", "enter")
         await wait(pilot, lambda: app.main.path == "fromcmd.py")
+
+
+class Answerer:
+    def __init__(self):
+        self.tools, self.user = "unset", None
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.tools, self.user = tools, messages[1]["content"]
+        return {"content": "It loads the contacts from a JSON file."}
+
+
+async def test_ask_mode_answers_in_the_log_and_never_proposes(tmp_path):
+    m = Answerer()
+    async with running(tmp_path, m) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        label = lambda: str(app.query_one("#editmode").label)
+        assert label() == "Edit: REPLACE"
+        await pilot.click("#editmode")
+        assert label() == "Edit: INSERT"
+        for want in ("Edit: DELETE", "ASK", "Edit: REPLACE", "Edit: INSERT", "Edit: DELETE", "ASK"):  # ask is the fourth stop and has no "Edit:"
+            await pilot.press("f5")
+            assert label() == want
+        assert app.main.edit == "ask"
+        await prompt(app, pilot, "what does this do?")
+        await wait(pilot, lambda: app.main.busy_since is None and m.user)
+        assert m.tools == [] and "Question: what does this do?" in m.user and "def load_contacts" in m.user  # no tools: it cannot edit
+        assert not isinstance(app.screen, ProposalScreen)
+        assert any("It loads the contacts" in str(w.render()) for w in app.main.query("#log Static"))
+        assert read(root).startswith("import json")  # nothing changed
+
+
+async def test_log_does_not_jump_to_the_bottom_when_the_user_has_scrolled_up(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        pane = app.main
+        for i in range(40):
+            pane.log_line(Text(f"line {i}"))
+        await pilot.pause(0.3)
+        log = pane.query_one("#log")
+        assert log.scroll_y >= log.max_scroll_y - 1  # at the bottom: new output is followed
+        await pane.start_live()
+        pane.live.collapsed = False
+        await pilot.pause(0.5)  # let the scroll-to-bottom that start_live asks for happen before the user scrolls up
+        log.scroll_to(y=0, animate=False)
+        await pilot.pause(0.2)
+        for _ in range(20):
+            pane.live_append("thinking", "more thinking " * 20)
+            pane.log_line(Text("another event"))
+            await pilot.pause(0.05)  # streamed output arrives over many event-loop turns
+        await pilot.pause(0.3)
+        assert log.scroll_y == 0  # the user scrolled up to read; nothing dragged the view down
+
+
+class StubLauncher:
+    """Stands in for Launcher: records model switches."""
+    def __init__(self):
+        self.model, self.procs, self.switched = None, {}, []
+
+    async def start(self):
+        return []
+
+    async def switch_model(self, model_id):
+        self.switched.append(model_id)
+        return [(f"switched to {model_id}", "dim")]
+
+    def stop(self):
+        pass
+
+
+async def test_settings_model_picker_switches_the_model_and_sets_a_fitting_thinking_budget(tmp_path, monkeypatch):
+    import codeling.app as appmod
+    entries = [dict(id="default", label="Plain model", args=[], thinks=False), dict(id="/m/thinker.gguf", label="Thinking model", args=[], thinks=True)]
+    monkeypatch.setattr(appmod, "models", lambda: entries)
+    L = StubLauncher()
+    app = CodelingApp("ws://localhost:1", settings_path=tmp_path / "s.json", launcher=L)
+    async with app.run_test(size=(140, 50)) as pilot:
+        await pilot.pause(0.5)
+        await pilot.press("f7")
+        await wait(pilot, lambda: isinstance(app.screen, SettingsScreen))
+        pick = app.screen.query_one("#model")
+        assert pick.value == "default"
+        await pilot.pause(0.5)
+        assert L.switched == []  # merely opening settings must not restart the model server
+        pick.value = "/m/thinker.gguf"
+        await wait(pilot, lambda: L.switched)
+        assert L.switched == ["/m/thinker.gguf"] and app.settings["model"] == "/m/thinker.gguf"
+        assert app.settings["think"] == 1024 and app.screen.query_one("#think").value == 1024  # a thinking model starts with thinking on
+        assert json.loads((tmp_path / "s.json").read_text())["model"] == "/m/thinker.gguf"
+        pick.value = "default"
+        await wait(pilot, lambda: len(L.switched) == 2)
+        assert app.settings["think"] == 0 and app.screen.query_one("#think").value == 0  # a model without thinking: the budget goes to 0
+        assert any("switched to default" in str(w.render()) for w in app.main.query("#log Static"))

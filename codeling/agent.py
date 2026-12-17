@@ -16,7 +16,7 @@ SYSTEMS = {
     "insert": "You add code by calling insert_after exactly once, with an inserts list: one {after_text, new_text} item per place. "
               "after_text is ONE existing line copied exactly; new_text is just the new line(s), indentation is handled for you. "
               "To add something at the start of a function, use its def line as after_text. To add inside a try or except block, use the try: or except line. "
-              "Do not retype existing code. Do not write code in prose.",
+              "If the locked lines are empty, just give new_text (after_text can be left empty). Do not retype existing code. Do not write code in prose.",
     "delete": "You delete code by calling delete_lines exactly once with first_text (one existing line copied exactly) and, for several lines, last_text. "
               "Do not write code in prose.",
 }
@@ -32,13 +32,14 @@ DEFAULT_THINK = 1024  # token budget used when a client just says think=true
 class Model:
     def __init__(self, url="http://localhost:8080", stop=("</tool_call>",)):
         self.url, self.stop = url, list(stop)
+        self.max_tokens = None  # experiments set a fixed cap; None keeps the default (thinking budget + 1500)
 
     async def chat(self, messages, tools, think=False, on_delta=None) -> dict:
         """Streams the reply. on_delta(kind, text) sees every fragment as it arrives: kind is thinking | content | tool."""
         budget = DEFAULT_THINK if think is True else int(think or 0)  # `think` is a token budget for the reasoning; 0 = off
         limit = budget * 4  # chars of reasoning we allow, at about 4 chars per token
-        body = {"messages": messages, "tools": tools, "temperature": 0.2, "max_tokens": budget + 1500 if budget else 1024, "stop": self.stop,
-                "chat_template_kwargs": {"enable_thinking": bool(budget)}, "stream": True}
+        body = {"messages": messages, "temperature": 0.2, "max_tokens": self.max_tokens or (budget + 1500 if budget else 1024), "stop": self.stop,
+                "chat_template_kwargs": {"enable_thinking": bool(budget)}, "stream": True} | ({"tools": tools} if tools else {})
         content, reasoning, calls, finish = "", "", {}, None
         async with httpx.AsyncClient(timeout=600) as c, c.stream("POST", f"{self.url}/v1/chat/completions", json=body) as r:
             r.raise_for_status()
@@ -105,6 +106,20 @@ def to_openai(mcp_tools, hidden=HIDDEN, only=None):
     return out
 
 
+FENCE = re.compile(r"```[\w+-]*[ \t]*\n(.*?)```", re.S)
+
+
+def fenced_code(content):
+    """The first fenced code block in a reply, or None. A block that is a pretend tool call ({"name": ..., "arguments": {"new_text": ...}},
+    often with Python-style triple quotes that make it invalid JSON) gives just its new_text, or nothing: it must never be taken as code."""
+    m = FENCE.search(content or "")
+    body = m.group(1) if m else ""
+    if re.match(r'\s*\{\s*"name"\s*:', body):
+        t = re.search(r'"new_text"\s*:\s*"""\n?(.*?)"""', body, re.S)
+        body = t.group(1) if t else ""
+    return body.rstrip("\n") + "\n" if body.strip() else None
+
+
 DEF = re.compile(r"\s*(async\s+def|def|class)\s")
 
 
@@ -119,10 +134,10 @@ def context(buffer, lock, header=12, outline=20):
     show = lambda rows: "\n".join(f"{i}: {lines[i - 1]}" for i in rows)
     parts = [("Top of the file", top), ("Other definitions", defs)]
     body = "\n\n".join(f"{title}:\n{show(rows)}" for title, rows in parts if rows)
-    return f"Context, read-only (you cannot change these lines; do not repeat them):\n{body}\n\n" if body else ""
+    return f"Context from the rest of the file, read-only (you cannot change these lines; do not repeat them in an edit):\n{body}\n\n" if body else ""
 
 
-async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None):
+async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None):
     """Returns a proposal dict, or None. `buffer` is the editor's text (what the user sees, saved or not); `lock` is a locks.Lock.
     After `fail_limit` failed attempts in a row, if the last syntax-error draft exists it is returned with `malformed` set,
     so the user can fix it by hand instead of getting nothing. `force` is an asyncio.Event: when set, the model's thinking is cut short."""
@@ -130,7 +145,7 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
     code = "\n".join(await _lines(session, path, lock, buffer))
     messages = [
         {"role": "system", "content": ("" if think else "/no_think ") + SYSTEMS[edit] + LINES_FROM_ONE + (THINK_NOTE if think else "")},
-        {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock)}Task: {prompt}"},
+        {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock) if ctx is None else ctx}Task: {prompt}"},
     ]
     fails, draft = 0, None
 
@@ -163,6 +178,9 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
         if not calls and think and (c := parse_text_call(msg.get("reasoning_content"))):  # thinking mode often writes the call inside its reasoning
             await emit("(the model wrote its tool call inside its thinking; using it)")
             calls = [c]
+        if not calls and edit == "replace" and (code := fenced_code(msg.get("content"))):  # a model that answers with a code block instead of calling the tool
+            await emit("(the model wrote its replacement as a code block instead of calling the tool; using it)")  # the lock and the syntax check still apply
+            calls = [{"id": "0", "function": {"name": "edit_range", "arguments": {"new_text": code}}}]
         if not calls:
             await emit(f"model made no tool call (finish_reason={msg.get('_finish')}, content={(msg.get('content') or '')[:300]!r}, keys={sorted(k for k in msg if msg[k])})")
             return None
@@ -211,6 +229,29 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
             return draft
     await emit("gave up after max steps")
     return None
+
+
+ASK_SYSTEM = ("You answer questions about code. Be brief and concrete, and point to line numbers when useful. "
+              "Do not rewrite the code unless asked." + LINES_FROM_ONE)
+
+
+async def ask(model, session, prompt, lock, path, buffer, emit, think=False, force=None, ctx=None):
+    """Ask mode: answer a question about the selected lines. No tools, no edit, nothing is proposed. Returns the answer text."""
+    code = "\n".join(await _lines(session, path, lock, buffer))
+    messages = [{"role": "system", "content": ("" if think else "/no_think ") + ASK_SYSTEM + (" First think briefly, then answer." if think else "")},
+                {"role": "user", "content": f"File {path}, selected lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock) if ctx is None else ctx}Question: {prompt}"}]
+
+    async def on_delta(sub, text):
+        await emit(text, "stream", sub=sub)
+        return sub == "thinking" and force is not None and force.is_set()
+
+    force and force.clear()
+    msg = await model.chat(messages, [], think=think, on_delta=on_delta)
+    if think and not (msg.get("content") or "").strip() and msg.get("_finish") in ("thinking_limit", "length"):
+        await emit("(thinking cut short; asking for the answer)")
+        notes = (msg.get("reasoning_content") or "(none)")[-4000:]
+        msg = await model.chat(messages + [{"role": "user", "content": f"Your notes so far:\n{notes}\n\nThat is enough thinking. Answer now."}], [], think=False, on_delta=on_delta)
+    return (msg.get("content") or "").strip()
 
 
 async def _lines(session, path, lock, buffer):
