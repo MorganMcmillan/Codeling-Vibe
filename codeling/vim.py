@@ -277,6 +277,7 @@ class Editor:
         return True
 
     def _insert_key(self, key, char):
+        """Processes a key in insert mode"""
         line = self._line()
         if key == "escape":
             self.mode = "normal"
