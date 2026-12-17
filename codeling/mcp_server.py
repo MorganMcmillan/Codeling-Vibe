@@ -1,12 +1,13 @@
 """MCP tool server. Read tools + edit_range (proposal only). No shell, no writes. Usage: mcp_server.py ROOT AUDIT_FILE"""
 import ast
 import json
-import re
+import shutil
 import sys
 import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from ripgrepy import Ripgrepy
 
 from codeling.index import Index, bad_call, import_name_problem, import_problem
 from codeling.locks import Lock, Rejection, as_dict, edit_range as _locks_edit_range, text_hash
@@ -112,13 +113,18 @@ def read_range(path: str, start: int, end: int, text: str = "") -> str:
 
 @tool
 def grep(pattern: str, path: str = ".") -> str:
-    """Regex search in Python files; returns path:line: text."""
-    rx, hits = re.compile(pattern), []
-    for p in py_files():
-        for i, line in enumerate(p.read_text().splitlines(), 1):
-            if rx.search(line):
-                hits.append(f"{p.relative_to(ROOT)}:{i}: {line.strip()}")
-    return capped("\n".join(hits))
+    """Regex search in Python files (ripgrep); returns path:line: text."""
+    if not shutil.which("rg"):
+        return capped("grep needs ripgrep (rg) installed")
+    rg = Ripgrepy(pattern, str(safe(path))).json().no_ignore().auto_hybrid_regex().glob("*.py")  # hybrid: lookarounds and backreferences fall back to PCRE2
+    for skip in sorted(SKIP):
+        rg = rg.glob(f"!{skip}")
+    try:
+        found = rg.run().as_dict
+    except (RuntimeError, ValueError):  # a regex rg cannot parse leaves it no output to decode
+        return capped(f"grep failed: ripgrep could not run the pattern {pattern!r}; check the regex")
+    hits = sorted((Path(m["data"]["path"]["text"]).relative_to(ROOT), m["data"]["line_number"], m["data"]["lines"]["text"].strip()) for m in found if m["type"] == "match")
+    return capped("\n".join(f"{p}:{n}: {t}" for p, n, t in hits))
 
 
 @tool

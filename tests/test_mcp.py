@@ -52,3 +52,25 @@ async def test_tools(tmp_path):
         assert (await call(s, "delete_lines", path="contacts.py", first_text="def find_contact(name):", base_hash=h, lock_start=16, lock_end=26))["rejected"] == "bad_range"
         assert (await call(s, "insert_after", path="contacts.py", inserts=[{"after_text": "def find_contact(name):", "new_text": "print('x')"}], base_hash=h, lock_start=16, lock_end=26))["rejected"] == "bad_range"
     assert len(audit.read_text().splitlines()) >= 8
+
+
+async def test_grep_uses_ripgrep_semantics_we_rely_on(tmp_path):
+    proj = tmp_path / "proj"
+    (proj / "pkg").mkdir(parents=True)
+    (proj / ".venv").mkdir()
+    (proj / "node_modules").mkdir()
+    (proj / "b.py").write_text("def save(x):\n    return x\n")
+    (proj / "a.py").write_text("def save_all():\n    pass\n")
+    (proj / "pkg" / "c.py").write_text("def save_c():\n    pass\n")
+    (proj / "notes.txt").write_text("def save in a text file\n")
+    (proj / ".venv" / "v.py").write_text("def save_venv():\n    pass\n")
+    (proj / "node_modules" / "n.py").write_text("def save_node():\n    pass\n")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(proj), str(tmp_path / "audit.jsonl")])
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        text = (await call(s, "grep", pattern="def save"))["text"]
+        assert text.split("\n") == ["a.py:1: def save_all():", "b.py:1: def save(x):", "pkg/c.py:1: def save_c():"]  # python files only, skipped folders left out, sorted
+        assert (await call(s, "grep", pattern="def save", path="pkg"))["text"] == "pkg/c.py:1: def save_c():"  # the path argument narrows the search
+        assert "b.py:1" in (await call(s, "grep", pattern=r"def (?=save\()"))["text"]  # lookahead: Python-style regex still works
+        assert "grep failed" in (await call(s, "grep", pattern="def (unclosed"))["text"]  # a bad regex is a message, not a crash
+        assert "not_allowed_path" in json.dumps(await call(s, "grep", pattern="x", path="../elsewhere"))
