@@ -280,7 +280,7 @@ async def test_create_file(tmp_path):
     await ws.send(json.dumps(dict(type="files.get")))
     files, _ = await until(ws, "files")
     assert "pkg/helpers.py" in files["files"]
-    for bad, why in [("contacts.py", "already exists"), ("../evil.py", "not_allowed_path"), ("notes.txt", "must end in .py"), ("  ", "must end in .py")]:
+    for bad, why in [("contacts.py", "already exists"), ("../evil.py", "not_allowed_path"), ("notes.txt", "not_allowed_path"), ("  ", "file name is required")]:
         m = await error_for(ws, type="file.create", path=bad)
         assert m["type"] == "error" and why in m["text"], (bad, m)
     assert not (tmp_path / "evil.py").exists()
@@ -458,3 +458,276 @@ async def test_tool_format_is_still_the_default(tmp_path):
     m, _ = await until(ws, "proposal", "no_proposal", "error")
     assert m["type"] == "proposal" and model.calls == 1
     srv.close()
+
+
+async def test_session_carries_earlier_answers_until_cleared(tmp_path):
+    class Spy:
+        seen = []
+
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            Spy.seen.append(messages[-1]["content"])
+            return {"content": "It is the helper that loads contacts."}
+
+    root, d, srv, ws = await session(tmp_path, Spy())
+    await ws.send(json.dumps(PROMPT | dict(edit="ask", prompt="what does this call?", ref="q")))
+    await until(ws, "answer")
+    assert "Earlier in this session" not in Spy.seen[0]
+    await ws.send(json.dumps(PROMPT | dict(edit="ask", prompt="and then?", ref="q2")))
+    await until(ws, "answer")
+    assert "what does this call?" in Spy.seen[1] and "loads contacts" in Spy.seen[1]
+    await ws.send(json.dumps({"type": "session.clear", "ref": "c"}))
+    await until(ws, "event")
+    await ws.send(json.dumps(PROMPT | dict(edit="ask", prompt="again", ref="q3")))
+    await until(ws, "answer")
+    assert "Earlier in this session" not in Spy.seen[2]
+    srv.close()
+
+
+async def test_at_mentions_paste_the_file_and_ignore_everything_else(tmp_path):
+    class Spy:
+        seen = []
+
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            Spy.seen.append(messages[-1]["content"])
+            return {"content": "ok"}
+
+    root, d, srv, ws = await session(tmp_path, Spy())
+    (root / "plan.md").write_text("Step one: be brief.\n")
+    (tmp_path / "secret.md").write_text("outside")
+    await ws.send(json.dumps(PROMPT | dict(edit="ask", prompt="follow @plan.md, use @dataclass, not @../secret.md or @nope.md", ref="m")))
+    await until(ws, "answer")
+    seen = Spy.seen[0]
+    assert "Step one: be brief." in seen and "@plan.md" in seen
+    assert "outside" not in seen and "@dataclass (" not in seen and "@nope.md (" not in seen
+    srv.close()
+
+
+async def test_every_text_file_is_listed_and_openable_and_markdown_is_saveable(tmp_path):
+    root, d, srv, ws = await session(tmp_path, Fixed("x", "{}"))
+    (root / "plan.md").write_text("# plan\n")
+    (root / "notes.txt").write_text("hi\n")
+    (root / "pic.png").write_bytes(b"\x89PNG\0\0")
+    (root / ".hidden").mkdir()
+    (root / ".hidden" / "a.py").write_text("x = 1\n")
+    await ws.send(json.dumps({"type": "files.get"}))
+    files = (await until(ws, "files"))[0]["files"]
+    assert "plan.md" in files and "notes.txt" in files and "contacts.py" in files
+    assert "pic.png" not in files and ".hidden/a.py" not in files
+    await ws.send(json.dumps({"type": "file.get", "ref": "g", "path": "notes.txt"}))
+    assert (await until(ws, "file"))[0]["text"] == "hi\n"
+    await ws.send(json.dumps({"type": "file.save", "ref": "s", "path": "plan.md", "text": "# plan\n- [ ] step (not python\n", "disk_hash": text_hash("# plan\n")}))
+    assert (await until(ws, "saved"))[0]["path"] == "plan.md"  # no syntax check on markdown
+    srv.close()
+
+
+async def test_block_mode_instructions_follow_the_file_type(tmp_path):
+    class Spy:
+        system = None
+
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            Spy.system = messages[0]["content"]
+            return {"content": "no block here"}
+
+    root, d, srv, ws = await session(tmp_path, Spy())
+    (root / "plan.md").write_text("# plan\n")
+    for path, end, want, absent in (("contacts.py", 13, "You edit Python code", "text file"), ("plan.md", 1, "You edit a text file", "Python")):
+        await ws.send(json.dumps(PROMPT | dict(path=path, start=1, end=end, format="block", ref=path)))
+        await until(ws, "no_proposal")
+        assert want in Spy.system and absent not in Spy.system, path
+    srv.close()
+
+
+def test_fenced_text_takes_the_outer_fence_and_never_an_inner_block():
+    from codeling.agent import fence_for, fenced_text
+    readme = "# T\n\n```python\nx = 1\n```\n\nmore\n"
+    assert fenced_text("Here:\n````markdown\n" + readme + "````\nbye") == readme  # inner python block stays inside
+    assert fenced_text("````\n" + readme + "````") == readme
+    assert fenced_text("```\nplain\n```") == "plain\n"  # a reply that is only one plain block is fine
+    assert fenced_text("```markdown\n" + readme + "```\n") == readme  # the usual small-model slip: three backticks outside, an inner block inside
+    assert fenced_text("Here:\n```\nplain\n```") is None and fenced_text("```\nplain\n```\nbye") is None
+    assert fenced_text(readme) is None  # no outer fence: never the inner example
+    assert fenced_text("````\n" + readme) is None  # opened, never closed
+    assert fenced_text("") is None and fenced_text("````\n````") is None
+    assert fence_for("a\n```py\nb\n```") == "````" and fence_for("plain") == "```"
+
+
+class Script:
+    """Model that plays back scripted replies and records what it was offered."""
+    def __init__(self, *replies):
+        self.replies, self.offered = list(replies), []
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.offered.append([t["function"]["name"] for t in tools])
+        self.last = messages
+        return self.replies.pop(0) if self.replies else {"content": "done"}
+
+
+def call(name, **args):
+    return {"content": "", "tool_calls": [{"id": "1", "function": {"name": name, "arguments": args}}]}
+
+
+async def test_grep_file_mode_pins_the_search_to_the_open_file_and_answers(tmp_path):
+    model = Script(call("grep", pattern="def ", path="find.py"), {"content": "load_contacts is at contacts.py:6"})
+    root, d, srv, ws = await session(tmp_path, model)
+    before = (root / "contacts.py").read_text()
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_file", prompt="where is load_contacts?")))
+    m, seen = await until(ws, "answer", "proposal", "no_proposal", "error")
+    assert m["type"] == "answer" and "contacts.py:6" in m["text"]
+    assert sorted(model.offered[0]) == ["grep", "read_range", "search_symbols"]
+    assert any("grep(pattern='def ', path='contacts.py'" in e.get("text", "") for e in seen)  # the model's path was replaced
+    assert "grep 'def ' found:" in model.last[-1]["content"] and "contacts.py:" in model.last[-1]["content"]
+    assert (root / "contacts.py").read_text() == before
+    srv.close()
+
+
+async def test_grep_codebase_mode_searches_other_files_and_blocks_edit_tools(tmp_path):
+    model = Script(call("edit_range", new_text="x"), call("grep", pattern="def find_contact"), {"content": "in contacts.py"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="where is find_contact?")))
+    m, _ = await until(ws, "answer", "proposal", "no_proposal", "error")
+    assert m["type"] == "answer"
+    assert "not available" in model.last[-2]["content"] or "def find_contact" in model.last[-1]["content"]
+    srv.close()
+
+
+async def test_grep_loop_stops_after_four_steps_with_no_tools_on_the_last(tmp_path):
+    model = Script(*[call("grep", pattern="def")] * 10)
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="loop")))
+    m, _ = await until(ws, "answer", "error")
+    assert m["type"] == "answer" and len(model.offered) == 4 and model.offered[-1] == []
+    srv.close()
+
+
+async def test_grep_with_no_matches_says_so_plainly(tmp_path):
+    model = Script(call("grep", pattern="zebra_feeder"), {"content": "not found"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="where is the zebra fed?")))
+    m, _ = await until(ws, "answer", "error")
+    fed = model.last[-1]["content"]
+    assert m["text"] == "not found" and "found no matches" in fed and '{"text"' not in fed
+    srv.close()
+
+
+async def test_a_grep_the_model_only_suggests_is_run_once(tmp_path):
+    say = {"content": "Call grep with the pattern `load_contacts` to confirm."}
+    model = Script(say, say, {"content": "unused"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="where are contacts loaded?")))
+    m, seen = await until(ws, "answer", "error")
+    assert sum("tool grep(pattern='load_contacts'" in e.get("text", "") for e in seen) == 1  # run the first time, not again
+    assert "grep 'load_contacts' found:" in model.last[-1]["content"] and m["text"].startswith("Call grep")
+    srv.close()
+
+
+def test_strip_echo_drops_our_feedback_header():
+    from codeling.agent import strip_echo
+    assert strip_echo('Tool result: {"text": "a.py:1: x"}\n\nAnswer: x is at a.py:1') == "x is at a.py:1"
+    assert strip_echo("grep 'x' found:\na.py:1: x\n\nIt is at a.py:1.") == "It is at a.py:1."
+    assert strip_echo("It is at a.py:1.") == "It is at a.py:1."
+
+
+async def test_the_same_grep_twice_is_not_run_again(tmp_path):
+    model = Script(call("grep", pattern="def"), call("grep", pattern="def"), {"content": "ok"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="q")))
+    m, seen = await until(ws, "answer", "error")
+    assert m["text"] == "ok" and sum("tool grep(" in e.get("text", "") for e in seen) == 1 and "already searched" in model.last[-1]["content"]
+    srv.close()
+
+
+class Capped(Script):
+    """Script that also records the max_tokens it was given on each call."""
+    max_tokens = None
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.caps = getattr(self, "caps", []) + [self.max_tokens]
+        return await super().chat(messages, tools, think, on_delta)
+
+
+async def test_plan_mode_greps_writes_a_plan_file_and_never_proposes(tmp_path):
+    model = Capped(call("grep", pattern="def save_contact"), {"content": "## Goal\nValidate email.\n## Steps\n1. Check '@' in save_contact."})
+    root, d, srv, ws = await session(tmp_path, model)
+    before = (root / "contacts.py").read_text()
+    await ws.send(json.dumps(PROMPT | dict(edit="plan", prompt="validate the email")))
+    m, _ = await until(ws, "plan", "answer", "proposal", "no_proposal", "error")
+    assert m["type"] == "plan" and m["text"].startswith("## Goal")
+    assert m["file"] == ".codeling/plans/plan-1.md" and (root / m["file"]).read_text() == m["text"]
+    assert (root / ".codeling/.gitignore").read_text() == "*\n"  # plans never get committed
+    assert sorted(model.offered[0]) == ["grep", "read_range", "search_symbols"] and model.caps == [None, None]  # search steps are not cut at 300 tokens
+    assert "smaller model will carry out your plan" in model.last[0]["content"]
+    assert (root / "contacts.py").read_text() == before and "Plan for contacts.py" in d.notes[-1]
+    srv.close()
+
+
+async def test_an_executor_runs_the_edit_instead_of_the_planner(tmp_path, monkeypatch):
+    import codeling.daemon as daemon
+    planner, local = Hang(), Fixed("edit_range", {"new_text": "def load_contacts():\n    return []\n"})
+    root, d, srv, ws = await session(tmp_path, local)
+    d.model = planner  # a cloud planner is in use; d.local is the local model
+    await ws.send(json.dumps(PROMPT | dict(executor="local", prompt="Implement this plan: ...")))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and local.calls == 1
+    made = []
+    monkeypatch.setattr(daemon, "CloudModel", lambda key, model_id: made.append((key, model_id)) or local)
+    await ws.send(json.dumps(PROMPT | dict(ref="r2", executor="claude-sonnet-5-5", key="sk-ant-x")))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and made == [("sk-ant-x", "claude-sonnet-5-5")]
+    srv.close()
+
+
+def test_plain_pattern_drops_guessed_anchors_but_keeps_definition_listing():
+    from codeling.agent import plain_pattern
+    assert plain_pattern("^zebra$") == "zebra" and plain_pattern("^zebra_count =") == "zebra_count"
+    assert plain_pattern("a\\|b\\|c") == "a|b|c"
+    assert plain_pattern("^def |^class |^@") == "^def |^class |^@" and plain_pattern("a|b") == "a|b"
+
+
+async def test_an_answer_citing_a_line_no_tool_showed_is_flagged(tmp_path):
+    model = Script(call("grep", pattern="def load_contacts"), {"content": "It is at contacts.py:6 and also at contacts.py:99."})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="where?")))
+    m, _ = await until(ws, "answer", "error")
+    assert "contacts.py:99" in m["text"].split("check before trusting:")[1] and "contacts.py:6" not in m["text"].split("check before trusting:")[1]
+    srv.close()
+
+
+async def test_a_snake_case_guess_with_no_match_is_retried_by_its_words(tmp_path):
+    model = Script(call("grep", pattern="load_nothing"), {"content": "ok"})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="q")))
+    m, seen = await until(ws, "answer", "error")
+    assert any("searching its words instead: load|nothing" in e.get("text", "") for e in seen)
+    assert "grep 'load|nothing' found:" in model.last[-1]["content"]  # `load` matches def load_contacts
+    srv.close()
+
+
+async def test_the_model_can_edit_a_plan_file_and_plan_save_writes_it_back_but_only_there(tmp_path):
+    plan = "## Goal\nValidate.\n## Steps\n1. Check it.\n"
+    model = Fixed("edit_range", {"new_text": "## Goal\nValidate the email.\n## Steps\n1. Check it.\n"})
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / ".codeling/plans").mkdir(parents=True)
+    (root / ".codeling/plans/plan-1.md").write_text(plan)
+    await ws.send(json.dumps(PROMPT | dict(path=".codeling/plans/plan-1.md", start=1, end=4, text=plan, prompt="be specific")))
+    m, _ = await until(ws, "proposal", "no_proposal", "error")
+    assert m["type"] == "proposal" and "Validate the email." in m["new_text"]  # a plan file is an ordinary .md file to the editor tools
+    await ws.send(json.dumps(dict(type="plan.save", ref="r1", path=".codeling/plans/plan-1.md", text="approved\n")))
+    await ws.send(json.dumps(dict(type="plan.save", ref="r1", path="contacts.py", text="x = 1\n")))
+    m, _ = await until(ws, "error")
+    assert "not_allowed_path" in m["text"] and (root / ".codeling/plans/plan-1.md").read_text() == "approved\n" and "x = 1" not in (root / "contacts.py").read_text()
+    srv.close()
+
+
+async def test_an_answer_cut_short_by_the_tool_call_cap_is_asked_for_again(tmp_path):
+    model = Script({"content": "The tools are a, b,", "_finish": "length"}, {"content": "The tools are a, b, c."})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="q")))
+    m, _ = await until(ws, "answer", "error")
+    assert m["text"] == "The tools are a, b, c." and model.offered[1] == []
+    srv.close()
+
+
+def test_grep_feedback_says_when_the_result_was_cut_off():
+    from codeling.agent import grep_feedback
+    assert "CUT OFF" in grep_feedback("x", json.dumps({"text": "a.py:1: x", "next_cursor": 2000}))
+    assert "CUT OFF" not in grep_feedback("x", json.dumps({"text": "a.py:1: x", "next_cursor": None}))

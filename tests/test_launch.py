@@ -26,6 +26,21 @@ def free_port():
         return s.getsockname()[1]
 
 
+async def test_a_local_executor_starts_the_local_server_when_a_cloud_model_is_in_use(tmp_path, monkeypatch):
+    import codeling.launch as launch
+    monkeypatch.setattr(launch, "models", lambda: [dict(id="default", label="A", args=["--a"], thinks=False), dict(id="c", label="C", args=[], thinks=True, cloud=True)])
+    root, llama = project(tmp_path)
+    L = Launcher(root, free_port(), free_port(), llama=llama, model="c")
+    try:
+        assert (await L.start())[-1][0].startswith("using C") and "model" not in L.procs  # cloud: no local server yet
+        msgs = await L.ensure_local()
+        assert "--a" in L.procs["model"].args and "A" in msgs[0][0]
+        first = L.procs["model"]
+        assert await L.ensure_local() == [] and L.procs["model"] is first  # already running: nothing to do
+    finally:
+        L.stop()
+
+
 def project(tmp_path):
     root = tmp_path / "proj"
     shutil.copytree("sample_project", root)
@@ -106,7 +121,7 @@ def test_llama_binary_is_found_or_explained(monkeypatch, tmp_path):
 
 async def test_switching_models_restarts_only_a_server_we_started(tmp_path, monkeypatch):
     import codeling.launch as launch
-    monkeypatch.setattr(launch, "models", lambda: [dict(id="default", label="A", args=["--a"], thinks=False), dict(id="b", label="B", args=["--b"], thinks=False)])
+    monkeypatch.setattr(launch, "models", lambda: [dict(id="default", label="A", args=["--a"], thinks=False), dict(id="b", label="B", args=["--b"], thinks=False), dict(id="c", label="C", args=[], thinks=True, cloud=True)])
     root, llama = project(tmp_path)
     mp = free_port()
     L = Launcher(root, free_port(), mp, llama=llama)
@@ -118,6 +133,9 @@ async def test_switching_models_restarts_only_a_server_we_started(tmp_path, monk
         assert L.model == "b" and L.procs["model"] is not first and first.poll() is not None  # the old one is gone, a new one runs
         assert "--b" in L.procs["model"].args and "B" in msgs[0][0]
         assert await L.model_ready(give_up=20) is None
+        local = L.procs["model"]
+        msgs = await L.switch_model("c")  # a cloud planner: the local server stays up for a local executor
+        assert L.model == "c" and L.procs["model"] is local and local.poll() is None and "keeps running" in msgs[0][0]
     finally:
         L.stop()
     other = await asyncio.start_server(lambda r, w: w.close(), "localhost", (mp := free_port()))  # a server somebody else started

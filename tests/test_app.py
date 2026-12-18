@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.widgets import Button, Collapsible, Input, OptionList, Static
 
 from codeling.agent import Model
-from codeling.app import CodelingApp, EditorScreen, NameScreen, ProposalScreen, SettingsScreen, Slider
+from codeling.app import CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
 from codeling.daemon import Daemon
 
 
@@ -287,15 +287,15 @@ async def test_edit_mode_button_and_history(tmp_path):
     rec = Rec()
     async with running(tmp_path, rec) as (app, pilot, root, d):
         await open_file(app, pilot)
-        await pilot.click("#editmode")  # replace -> insert
-        assert app.main.edit == "insert" and "INSERT" in str(app.query_one("#editmode").label)
+        await pilot.press("shift+tab")  # replace -> insert
+        assert app.main.edit == "insert" and app.query_one("#editmode").value == "insert"
         await prompt(app, pilot, "hello")
         await wait(pilot, lambda: rec.tools)
         assert rec.tools == {"insert_after"}
         await pilot.press("f5")  # insert -> delete (works from the prompt too)
         await prompt_typed(app, pilot, "second")
         await wait(pilot, lambda: rec.tools == {"delete_lines"})
-        await pilot.press("f5", "f5")  # delete -> ask -> replace
+        await pilot.press("f5", "f5", "f5", "f5", "f5")  # delete -> ask -> grep file -> grep codebase -> plan -> replace
         p = app.query_one("#prompt")
         await pilot.press(*"draft")
         await pilot.press("up")
@@ -444,7 +444,7 @@ async def test_settings_slider_sets_the_thinking_budget_and_it_reaches_the_model
         await pilot.press(*["right"] * 8)  # stops at the last value
         assert slider.value == 4096
         await pilot.press("home")
-        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0, "attempts": 2, "model": None, "format": "tool"}  # saved
+        assert slider.value == 0 and json.loads((tmp_path / "settings.json").read_text()) == {"think": 0, "attempts": 2, "model": None, "format": "tool", "executor": "local"}  # saved
         await pilot.click("#think", offset=(2 * Slider.W + 1, 0))  # click the third stop
         assert slider.value == 512
         await pilot.press("end", "left")
@@ -523,6 +523,19 @@ async def test_plus_button_creates_and_opens_a_file_and_pencil_renames(tmp_path)
         assert not (root / "x.py").exists()
 
 
+async def test_ctrl_o_opens_a_file_with_autocomplete(tmp_path):
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        (root / "alpha.py").write_text("x = 1\n")
+        await app.send(type="files.get")
+        await wait(pilot, lambda: app.query_one("#files", OptionList).option_count > 0)
+        await pilot.press("ctrl+o")
+        await wait(pilot, lambda: isinstance(app.screen, NameScreen))
+        await pilot.press("a", "l")
+        await wait(pilot, lambda: app.screen.query_one(Input)._suggestion == "alpha.py")
+        await pilot.press("right", "enter")  # Right accepts the completion
+        await wait(pilot, lambda: app.main.path == "alpha.py")
+
+
 async def test_palette_offers_new_file_and_rename_file(tmp_path):
     async with running(tmp_path, Rec()) as (app, pilot, root, d):
         titles = {c.title: c for c in app.get_system_commands(app.screen)}
@@ -546,11 +559,11 @@ async def test_ask_mode_answers_in_the_log_and_never_proposes(tmp_path):
     m = Answerer()
     async with running(tmp_path, m) as (app, pilot, root, d):
         await open_file(app, pilot)
-        label = lambda: str(app.query_one("#editmode").label)
-        assert label() == "Edit: REPLACE"
-        await pilot.click("#editmode")
-        assert label() == "Edit: INSERT"
-        for want in ("Edit: DELETE", "ASK", "Edit: REPLACE", "Edit: INSERT", "Edit: DELETE", "ASK"):  # ask is the fourth stop and has no "Edit:"
+        label = lambda: app.query_one("#editmode").value
+        assert label() == "replace"
+        await pilot.press("shift+tab")
+        assert label() == "insert"
+        for want in ("delete", "ask", "grep_file", "grep_codebase", "plan", "replace", "insert", "delete", "ask"):
             await pilot.press("f5")
             assert label() == want
         assert app.main.edit == "ask"
@@ -628,3 +641,37 @@ def test_format_defaults_to_code_blocks_and_the_settings_file_can_switch_it_back
     assert CodelingApp("ws://localhost:1", settings_path=tmp_path / "none.json").settings["format"] == "block"
     (tmp_path / "s.json").write_text('{"format": "tool"}')
     assert CodelingApp("ws://localhost:1", settings_path=tmp_path / "s.json").settings["format"] == "tool"
+
+
+class Planner:
+    """Writes a plan when it can grep (the planner), and an edit_range call otherwise (the executor). Records every prompt."""
+    def __init__(self):
+        self.prompts = []
+
+    async def chat(self, messages, tools, think=False, on_delta=None):
+        self.prompts.append(messages[-1]["content"])
+        if "grep" in {t["function"]["name"] for t in tools}:
+            return {"content": "## Goal\nAdd a docstring.\n## Steps\n1. Add it under the def line."}
+        return {"content": "", "tool_calls": [{"id": "1", "function": {"name": "edit_range", "arguments": {"new_text": DEF + DOC("Save a contact.") + LOAD}}}]}
+
+
+async def test_plan_mode_shows_the_plan_and_approving_runs_the_executor(tmp_path):
+    m = Planner()
+    async with running(tmp_path, m) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        assert not app.main.query_one("#executor").display  # only shown in plan mode
+        app.main.query_one("#editmode").value = "plan"
+        await pilot.pause()
+        assert app.main.query_one("#executor").display
+        app.main.query_one("#executor").value = "local"
+        app.main.query_one("#code").focus()
+        await highlight_save_contact(app, pilot)
+        await prompt(app, pilot, "add a docstring")
+        await wait(pilot, lambda: isinstance(app.screen, PlanScreen))
+        assert "Approve runs it with local model on lines 16-17" in str(app.screen.query_one("#head").render())
+        await pilot.press("enter")  # approve the plan: the executor edits the same lines
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen) and not isinstance(app.screen, PlanScreen))
+        assert "Task: Implement this plan:\n\n## Goal\nAdd a docstring." in m.prompts[-1]
+        await pilot.press("enter")
+        await wait(pilot, lambda: "Save a contact." in read(root))
+        assert app.settings["executor"] == "local"

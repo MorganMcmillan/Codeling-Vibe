@@ -7,7 +7,9 @@ from pathlib import Path
 import anthropic
 
 KEY_FILE = Path.home() / ".config/codeling/anthropic_key"
-CLOUD_MODELS = [dict(id="claude-haiku-5-5", label="Claude Haiku 5.5 (cloud, needs an API key)", thinks=True, cloud=True)]
+CLOUD_MODELS = [dict(id="claude-haiku-5-5", label="Claude Haiku 5.5 (cloud, needs an API key)", thinks=True, cloud=True),  # first: check_key tests keys against it
+                dict(id="claude-sonnet-5-5", label="Claude Sonnet 5.5 (cloud, needs an API key)", thinks=True, cloud=True),
+                dict(id="claude-opus-5-5", label="Claude Opus 5.5 (cloud, needs an API key)", thinks=True, cloud=True)]
 
 
 def load_key():

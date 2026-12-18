@@ -74,3 +74,29 @@ async def test_grep_uses_ripgrep_semantics_we_rely_on(tmp_path):
         assert "b.py:1" in (await call(s, "grep", pattern=r"def (?=save\()"))["text"]  # lookahead: Python-style regex still works
         assert "grep failed" in (await call(s, "grep", pattern="def (unclosed"))["text"]  # a bad regex is a message, not a crash
         assert "not_allowed_path" in json.dumps(await call(s, "grep", pattern="x", path="../elsewhere"))
+
+
+async def test_grep_cursor_pages_a_long_result(tmp_path):
+    (tmp_path / "a.py").write_text("".join(f"x{i} = 1  # {'y' * 60}\n" for i in range(100)))
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(tmp_path), str(tmp_path / "audit.jsonl")])
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        first = await call(s, "grep", pattern="x")
+        assert first["next_cursor"] and first["text"] != (await call(s, "grep", pattern="x", cursor=first["next_cursor"]))["text"]
+
+
+async def test_grep_hit_names_the_function_it_is_in(tmp_path):
+    (tmp_path / "a.py").write_text("def outer():\n    def inner():\n        zebra = 1\n    return zebra\n\nzebra = 2\n")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(tmp_path), str(tmp_path / "audit.jsonl")])
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        out = (await call(s, "grep", pattern="zebra"))["text"].split("\n")
+        assert out == ["a.py:3: zebra = 1  [in inner]", "a.py:4: return zebra  [in outer]", "a.py:6: zebra = 2"]
+
+
+async def test_grep_on_a_decorator_says_what_it_decorates(tmp_path):
+    (tmp_path / "a.py").write_text("def helper():\n    pass\n\n\n@tool\ndef exposed():\n    pass\n")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(tmp_path), str(tmp_path / "audit.jsonl")])
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        assert (await call(s, "grep", pattern="^@"))["text"] == "a.py:5: @tool  [decorates exposed]"

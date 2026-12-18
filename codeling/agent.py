@@ -24,6 +24,47 @@ BLOCK_SYSTEM = ("You edit Python code. Reply with the complete new version of th
                 "It must contain ALL the locked lines again, with your change applied and every unchanged line kept exactly (if the locked lines are empty, just write the new code). "
                 "The block is re-indented to fit, so only keep indentation consistent relative to its first line. Only the locked lines can change: do not add imports "
                 "that belong outside them, and use the names listed in the context (imports, constants, other functions) instead of inventing new ones.")
+TEXT_BLOCK_SYSTEM = ("You edit a text file. Reply with the complete new version of the locked lines inside ONE fence of FOUR backticks (```` on its own line before and after), and nothing after it. "
+                     "Four, because the text may itself contain ``` code blocks: those stay inside your fence. "
+                     "It must contain ALL the locked lines again, with your change applied and every unchanged line kept exactly (if the locked lines are empty, just write the new text). "
+                     "Only the locked lines can change.")
+
+
+FENCE_LINE = re.compile(r"^[ \t]*(`{3,})[\w+-]*[ \t]*$")
+
+
+def fenced_text(content):
+    """The text of a reply for a non-Python file. The text may hold ``` blocks of its own, so the fence that counts is the outer one:
+    if the reply is wrapped in a fence (first non-blank line opens it, last non-blank line is a bare fence at least as long), that is it, inner blocks included;
+    failing that, a fence of four or more backticks anywhere (after some chatter), up to the last bare fence as long as it. Anything else is None, never
+    an inner block: a README with a code example must not be replaced by the example."""
+    lines = (content or "").split("\n")
+    fences = [(i, len(m.group(1))) for i, l in enumerate(lines) if (m := FENCE_LINE.match(l))]
+    bare = lambda i: not lines[i].strip("` \t")
+    live = [i for i, l in enumerate(lines) if l.strip()]
+    first = next(((i, n) for i, n in fences if live and i == live[0]), None) or next(((i, n) for i, n in fences if n >= 4), None)
+    if not first:
+        return None
+    a, n = first
+    closes = [i for i, k in fences if i > a and k >= n and bare(i) and (a != live[0] or i == live[-1])]
+    if not closes:
+        return None
+    body = "\n".join(lines[a + 1 : closes[-1]])
+    return body.rstrip("\n") + "\n" if body.strip() else None
+
+
+def extract(content, path):
+    return fenced_code(content) if str(path).endswith(".py") else fenced_text(content)
+
+
+def fence_for(text):  # a fence for showing text to the model that no line of the text can close
+    return "`" * max(3, max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
+
+
+def block_system(path):
+    return BLOCK_SYSTEM if str(path).endswith(".py") else TEXT_BLOCK_SYSTEM
+
+
 THINK_NOTE = (" First think briefly: a few sentences on what the new code must do, and no more than that. "
               "Never write out the full code while thinking; when you know what to do, call the tool.")
 LINES_FROM_ONE = " Line numbers start at 1: the first line of a file is line 1, not 0."
@@ -141,7 +182,7 @@ def context(buffer, lock, header=12, outline=20):
     return f"Context from the rest of the file, read-only (you cannot change these lines; do not repeat them in an edit):\n{body}\n\n" if body else ""
 
 
-async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None, fmt="tool"):
+async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None, fmt="tool", memo=""):
     """Returns a proposal dict, or None. `buffer` is the editor's text (what the user sees, saved or not); `lock` is a locks.Lock.
     After `fail_limit` failed attempts in a row, if the last syntax-error draft exists it is returned with `malformed` set,
     so the user can fix it by hand instead of getting nothing. `force` is an asyncio.Event: when set, the model's thinking is cut short."""
@@ -149,10 +190,11 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
     block = fmt == "block" and edit in ("replace", "insert")  # the model writes a code block and no tool call; the edit is made here, over the locked lines
     shown = [] if block else tools
     code = "\n".join(await _lines(session, path, lock, buffer))
+    fence = fence_for(code) if not str(path).endswith(".py") else "```"
     note = THINK_NOTE.replace("call the tool", "write the code block") if block else THINK_NOTE
     messages = [
-        {"role": "system", "content": ("" if think else "/no_think ") + (BLOCK_SYSTEM if block else SYSTEMS[edit]) + LINES_FROM_ONE + (note if think else "")},
-        {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock) if ctx is None else ctx}Task: {prompt}"},
+        {"role": "system", "content": ("" if think else "/no_think ") + (block_system(path) if block else SYSTEMS[edit]) + LINES_FROM_ONE + (note if think else "")},
+        {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n{fence}\n{code}\n{fence}\n{context(buffer, lock) if ctx is None else ctx}{memo}Task: {prompt}"},
     ]
     fails, draft = 0, None
 
@@ -181,19 +223,19 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
                                    shown, think=False, on_delta=on_delta)
             calls = msg.get("tool_calls") or []
         if block:  # the code block is the edit: Codeling makes the edit_range call itself
-            if code := fenced_code(msg.get("content")):
+            if code := extract(msg.get("content"), path):
                 calls = [{"id": "0", "function": {"name": "edit_range", "arguments": {"new_text": code}}}]
             else:
                 fails += 1
                 await emit(f"no code block in the reply (finish_reason={msg.get('_finish')}, content={(msg.get('content') or '')[:300]!r})")
-                messages += [{"role": "assistant", "content": msg.get("content") or ""}, {"role": "user", "content": "There was no code block. Reply with the new code in one ```python block."}]
+                messages += [{"role": "assistant", "content": msg.get("content") or ""}, {"role": "user", "content": "There was no code block. Reply with the new " + ("code in one ```python block." if path.endswith(".py") else "text inside one fence of four backticks (````), nothing outside it.")}]
                 continue
         if not calls and (c := parse_text_call(msg.get("content"))):
             calls = [c]
         if not calls and think and (c := parse_text_call(msg.get("reasoning_content"))):  # thinking mode often writes the call inside its reasoning
             await emit("(the model wrote its tool call inside its thinking; using it)")
             calls = [c]
-        if not calls and edit == "replace" and (code := fenced_code(msg.get("content"))):  # a model that answers with a code block instead of calling the tool
+        if not calls and edit == "replace" and (code := extract(msg.get("content"), path)):  # a model that answers with a code block instead of calling the tool
             await emit("(the model wrote its replacement as a code block instead of calling the tool; using it)")  # the lock and the syntax check still apply
             calls = [{"id": "0", "function": {"name": "edit_range", "arguments": {"new_text": code}}}]
         if not calls:
@@ -250,23 +292,138 @@ ASK_SYSTEM = ("You answer questions about code. Be brief and concrete, and point
               "Do not rewrite the code unless asked." + LINES_FROM_ONE)
 
 
-async def ask(model, session, prompt, lock, path, buffer, emit, think=False, force=None, ctx=None):
-    """Ask mode: answer a question about the selected lines. No tools, no edit, nothing is proposed. Returns the answer text."""
+GREP_NOTE = (" You cannot see the project, only the lines you are given. Your FIRST reply must be a call to the grep tool (a short regex for an identifier from the question, like a function or constant name, not a plain English word); never answer before you have a grep result. "
+             "The pattern is a regex, so try several guesses at once with |, like name_a|name_b, and write names as they appear in code (snake_case). Plain words work; do not add backslashes. Only to list what a file defines, grep for '^def |^class |^@|    @' (definitions and decorators); a decorator hit shows [decorates name]: those names are the ones it registers or exposes; defs without a decorator are helpers; in every other search do not use ^ or =, just the words. To find where a limit or setting is used, guess several related words with |. search_symbols finds functions and classes by part of their name. "
+             "Results are path:line: text  [in function], which names the function a hit is inside. Use read_range on a hit if you need the lines around it. Then answer in two or three sentences, citing path:line, using only what the tool returned. If grep finds nothing after two tries, say it was not found.")
+GREP_AFTER = "\n\nAnswer from these results only. If they do not contain the answer, call grep again with a different pattern."
+GREP_NONE = " found no matches. Call grep again with one identifier, or several guesses at once with |."
+
+
+PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry out your plan on the selected lines, so it must be easy to follow. You cannot see the project, only the lines you are given. "
+               "Your FIRST reply must be a call to the grep tool (a regex for identifiers from the request, several guesses at once with |, names as they appear in code); use read_range on a hit for the lines around it. "
+               "When you know enough, reply with the plan in markdown and nothing else: ## Goal (one or two sentences), ## Where (the files and functions to change, citing path:line), "
+               "## Steps (numbered, one concrete change each, using the real names you found), ## Check (how to tell it works). Short snippets only, never the full code." + LINES_FROM_ONE)
+
+
+def suggested_grep(content):
+    """The pattern of a grep the model wrote about instead of calling: `grep -r "x"`, `pattern `x``. None when there is none."""
+    m = re.search(r"\bgrep\b[^\n`'\"]{0,40}[`'\"]([^`'\"\n]{1,80})[`'\"]", content or "")
+    return m and m.group(1)
+
+
+def grep_feedback(pattern, raw):
+    """What the model sees after a grep: the hits, or a plain "no matches", never the raw JSON (small models copy it into the answer)."""
+    try:
+        got = json.loads(raw)
+        text = got["text"]
+    except (ValueError, KeyError, TypeError):
+        return f"Tool result: {raw[:2000]}"
+    cut = "\n(MORE RESULTS WERE CUT OFF: this list is incomplete. Search a narrower pattern or a single file to see the rest.)" if got.get("next_cursor") else ""
+    return f"grep {pattern!r}" + (f" found:\n{text}{cut}{GREP_AFTER}" if text.strip() else GREP_NONE)
+
+
+def plain_pattern(pattern):
+    """Small models anchor guesses (a name with a leading caret, a trailing dollar or an equals sign) so they match nothing; anchors only matter when listing definitions."""
+    p = str(pattern or "").replace("\\|", "|")  # `a\|b` is grep's alternation; in ripgrep it would mean a literal pipe
+    return p if re.search(r"def|class|@", p) else re.sub(r"\s*=+\s*$", "", p.strip().lstrip("^").rstrip("$")) or p
+
+
+def unverified(answer, seen):
+    """The path:line references in an answer that no tool result contained: small models invent them."""
+    return sorted(set(re.findall(r"[\w./-]+\.\w+:\d+", answer)) - seen)
+
+
+def pattern_parts(pattern):
+    """`retry_limit` -> `retry|limit`: the words of a snake_case guess, for when the whole guess matches nothing. None when there is nothing to split."""
+    parts = [w for w in re.split(r"[^A-Za-z0-9]+", pattern) if len(w) >= 3]
+    return "|".join(parts) if len(parts) > 1 and "|" not in pattern else None
+
+
+def strip_echo(answer):
+    # shortcut: only strips our own feedback headers at the very start; if models echo elsewhere, filter by message history instead
+    answer = re.sub(r"\A(Tool result:|grep '[^\n]*' found)[\s\S]*?(\n\s*\n|(?=Answer:))", "", answer.strip())
+    return re.sub(r"\AAnswer:\s*", "", answer).strip()
+
+
+async def ask(model, session, prompt, lock, path, buffer, emit, think=False, force=None, ctx=None, memo="", tools=None, scope="file", max_steps=4, plan=False):
+    """Ask mode: answer a question about the selected lines. Nothing is proposed. Returns the answer text.
+    With `tools` (grep, read_range) the model may search first; scope "file" pins every call to this file.
+    plan=True: Plan mode, the answer is a markdown plan (its own instructions, and no 300-token cap on search steps, where a plan may already come)."""
     code = "\n".join(await _lines(session, path, lock, buffer))
-    messages = [{"role": "system", "content": ("" if think else "/no_think ") + ASK_SYSTEM + (" First think briefly, then answer." if think else "")},
-                {"role": "user", "content": f"File {path}, selected lines {lock.start}-{lock.end}:\n```\n{code}\n```\n{context(buffer, lock) if ctx is None else ctx}Question: {prompt}"}]
+    fence = fence_for(code) if not str(path).endswith(".py") else "```"
+    ctx = "" if tools else ctx  # a model that can search should not be handed an index to answer from memory
+    messages = [{"role": "system", "content": ("" if think else "/no_think ") + (PLAN_SYSTEM if plan else ASK_SYSTEM + (GREP_NOTE if tools else "")) + (" First think briefly, then answer." if think else "")},
+                {"role": "user", "content": f"File {path}, selected lines {lock.start}-{lock.end}:\n{fence}\n{code}\n{fence}\n{context(buffer, lock) if ctx is None else ctx}{memo}Question: {prompt}" + ("\nCall grep now." if tools else "")}]
 
     async def on_delta(sub, text):
         await emit(text, "stream", sub=sub)
         return sub == "thinking" and force is not None and force.is_set()
 
-    force and force.clear()
-    msg = await model.chat(messages, [], think=think, on_delta=on_delta)
-    if think and not (msg.get("content") or "").strip() and msg.get("_finish") in ("thinking_limit", "length"):
-        await emit("(thinking cut short; asking for the answer)")
-        notes = (msg.get("reasoning_content") or "(none)")[-4000:]
-        msg = await model.chat(messages + [{"role": "user", "content": f"Your notes so far:\n{notes}\n\nThat is enough thinking. Answer now."}], [], think=False, on_delta=on_delta)
-    return (msg.get("content") or "").strip()
+    offered, grepped, seen = {t["function"]["name"] for t in tools or []}, set(), set()  # seen: path:line the tools showed
+    for step in range(max_steps if tools else 1):
+        force and force.clear()
+        last = step == max_steps - 1
+        if tools and last:  # no tools on the last call: say so, or the model repeats "call grep again"
+            messages.append({"role": "user", "content": "No more searching. Write the plan now from the results above." if plan else "No more searching. Answer now in two or three sentences from the results above, or say it was not found."})
+        cap, model.max_tokens = getattr(model, "max_tokens", None), (300 if tools and not last and not think and not plan else getattr(model, "max_tokens", None)) 
+        try:
+            msg = await model.chat(messages, [] if last or not tools else tools, think=think, on_delta=on_delta)
+        finally:
+            model.max_tokens = cap
+        if think and not (msg.get("content") or "").strip() and msg.get("_finish") in ("thinking_limit", "length"):
+            await emit("(thinking cut short; asking for the answer)")
+            notes = (msg.get("reasoning_content") or "(none)")[-4000:]
+            msg = await model.chat(messages + [{"role": "user", "content": f"Your notes so far:\n{notes}\n\nThat is enough thinking. Answer now."}], [], think=False, on_delta=on_delta)
+        calls = (msg.get("tool_calls") or []) if tools and not last else []
+        if tools and not last and not calls and (c := parse_text_call(msg.get("content"))):
+            calls = [c]
+        if tools and not last and not calls and "grep" in offered and (pat := suggested_grep(msg.get("content"))) and pat not in grepped:
+            await emit("(the model suggested a grep instead of calling it; running it)")
+            calls = [{"id": "text", "function": {"name": "grep", "arguments": {"pattern": pat}}}]
+        if not calls and tools and not last and msg.get("_finish") == "length":  # the tool-call token cap cut an answer short: ask again without it
+            msg = await model.chat(messages, [], think=think, on_delta=on_delta)
+        if not calls:
+            answer = strip_echo(msg.get("content") or "")
+            if tools and (bad := unverified(answer, seen)):
+                answer += f"\n\n(Not in any search result, so check before trusting: {', '.join(bad)})"
+            return answer
+        name, args = calls[0]["function"]["name"], calls[0]["function"]["arguments"]
+        messages.append({"role": "assistant", "content": ""})
+        if name not in offered:
+            messages.append({"role": "user", "content": f"The tool {name} is not available. Use one of: {', '.join(sorted(offered))}."})
+            continue
+        try:
+            args = json.loads(args, strict=False) if isinstance(args, str) else dict(args)
+        except ValueError:
+            messages.append({"role": "user", "content": "That tool call was not valid JSON. Call the tool again with valid JSON arguments."})
+            continue
+        if scope == "file" or name == "grep":  # file scope stays in this file; codebase greps search the whole project (a small model otherwise narrows to the open file)
+            args["path"] = path if scope == "file" else "."
+        if name == "read_range":
+            args["text"] = buffer  # the editor buffer, saved or not
+        if name == "grep":
+            args["pattern"] = plain_pattern(args.get("pattern"))
+        if name == "grep" and len(args.get("pattern") or "") < 3:
+            messages.append({"role": "user", "content": "That pattern is too short. Search for an identifier or a word of at least 3 characters."})
+            continue
+        if name == "grep" and args.get("pattern") in grepped:  # the same search again finds the same lines
+            messages.append({"role": "user", "content": f"You already searched for {args.get('pattern')!r}. Use a different pattern, or answer from the results you have."})
+            continue
+        await emit(f"tool {name}({', '.join(f'{k}={str(v)[:60]!r}' for k, v in args.items() if k != 'text')})")
+        res = await session.call_tool(name, args)
+        raw = res.content[0].text
+        seen.update(re.findall(r"^([\w./-]+\.\w+:\d+):", json.loads(raw).get("text", "") if raw.startswith("{") else "", re.M))  # grep hits are path:line:
+        if name == "read_range":
+            seen.update(f"{args.get('path')}:{n}" for n in range(args.get("start", 0), args.get("end", 0) + 1))
+        if name == "grep":
+            grepped.add(args.get("pattern"))
+        if name == "grep" and raw.startswith("{") and not json.loads(raw).get("text", "").strip() and (parts := pattern_parts(args["pattern"])) and parts not in grepped:
+            await emit(f"(no matches for {args['pattern']!r}; searching its words instead: {parts})")
+            args["pattern"], grepped = parts, grepped | {parts}
+            raw = (await session.call_tool("grep", args)).content[0].text
+            seen.update(re.findall(r"^([\w./-]+\.\w+:\d+):", json.loads(raw).get("text", ""), re.M))
+        messages.append({"role": "user", "content": grep_feedback(args.get("pattern"), raw) if name == "grep" else f"Tool result: {raw[:2000]}"})
+    return ""
 
 
 async def _lines(session, path, lock, buffer):

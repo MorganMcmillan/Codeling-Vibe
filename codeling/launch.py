@@ -74,6 +74,7 @@ class Launcher:
         self.root, self.daemon_port, self.model_port = Path(root).resolve(), daemon_port, model_port
         self.llama = llama  # the server command, for tests; else worked out from the environment
         self.model = model  # id of the chosen model (see models()); None = the default
+        self.last_local = None  # the last local model chosen, for a local executor while a cloud model is in use; None = the default
         self.logs = Path(tempfile.mkdtemp(prefix="codeling-"))
         self.procs: dict[str, subprocess.Popen] = {}  # only what we started
         atexit.register(self.stop)
@@ -103,11 +104,13 @@ class Launcher:
             out += self._start_model()
         return out
 
-    def _start_model(self):
+    def _start_model(self, local=False):
         binary = self.llama or llama_binary()
         if binary is None:
             return [("model server not started: no llama-server found; set CODELING_LLAMA", "bold red")]
         entry = pick_model(self.model)
+        if local and entry.get("cloud"):  # a local executor while a cloud model is in use
+            entry = pick_model(self.last_local)
         if entry.get("cloud"):
             return [(f"using {entry['label']}; no local model server needed", "dim")]
         self._spawn("model", [*binary, *entry["args"], "--port", str(self.model_port)])
@@ -116,14 +119,24 @@ class Launcher:
     async def switch_model(self, model_id):
         """Restarts the model server we started with another model. A server we did not start is left alone."""
         self.model = model_id
-        cloud = pick_model(model_id).get("cloud")
+        entry = pick_model(model_id)
+        if not entry.get("cloud"):
+            self.last_local = model_id
+        if entry.get("cloud"):  # the local server keeps running, so a plan can still pick "local model" as its executor
+            return [(f"using {entry['label']}; the local model server keeps running for local executors", "dim")]
         if (p := self.procs.get("model")) is None:
-            if is_up(self.model_port) and not cloud:
+            if is_up(self.model_port):
                 return [(f"can't switch models: the server on port {self.model_port} was not started by Codeling. Stop it, then restart Codeling.", "bold red")]
         else:
             self._kill(p)
             del self.procs["model"]
         return self._start_model()
+
+    async def ensure_local(self):
+        """A local executor was chosen: start the local model server unless one is up (ours or somebody else's). Returns [(message, style)]."""
+        if "model" in self.procs or is_up(self.model_port):
+            return []
+        return self._start_model(local=True)
 
     async def model_ready(self, give_up=1800):
         """Waits until the model server we started answers /health. Returns None when ready, else why not."""

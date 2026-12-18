@@ -195,6 +195,10 @@ async def test_slash_question_n_and_N_search_through_a_popup(tmp_path):
         assert ed.row == 3
         await pilot.press("N")
         assert ed.row == 1  # N goes the opposite way
+        await pilot.press("N")
+        assert ed.row == 3  # and again: N never turns into n
+        await pilot.press("N")
+        assert ed.row == 1
         await pilot.press("?")
         await wait(pilot, lambda: isinstance(app.screen, SearchScreen))
         await pilot.press("enter")  # empty: repeat the last pattern, now upward (wraps to the last match)
@@ -264,3 +268,48 @@ async def test_long_lines_do_not_fold_so_G_lands_on_the_cursor(tmp_path):
         await pilot.press("G")
         await pilot.pause()
         assert wrap.scroll_y <= 199 <= wrap.scroll_y + wrap.size.height - 1
+
+
+async def test_python_files_are_colored_and_other_files_are_not(tmp_path):
+    from tests.test_app import Rec, open_file, running
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        code = app.query_one("#code")
+        app.main.ed.lines[:] = ["def f():", "    return 'x'  # hi", ""]
+        app.main.ed.hi = 2
+        app.main.redraw()
+        assert code.colors("a.py", app.main.ed.lines) and any(r.style for r in code.colors("a.py", app.main.ed.lines)[0].spans)
+        assert code.colors("a.txt", app.main.ed.lines) is None
+        app.main.ed.set_cursor(2)
+        app.main.redraw()  # the cursor on an empty last line must still draw
+
+
+async def test_f10_copies_the_models_last_answer(tmp_path, monkeypatch):
+    from codeling import clip
+    from tests.test_app import Rec, open_file, running
+    got = []
+    monkeypatch.setattr(clip, "copy", lambda t: got.append(t) or True)
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await pilot.press("f10")
+        assert got == []  # nothing yet
+        await app.main.receive({"type": "answer", "text": "It loads contacts."})
+        await pilot.press("f10")
+        assert got == ["It loads contacts."]
+
+
+async def test_clicking_model_label_copies_that_answer(tmp_path, monkeypatch):
+    from codeling import clip
+    from codeling.app import Answer
+    from tests.test_app import Rec, open_file, running
+    got = []
+    monkeypatch.setattr(clip, "copy", lambda t: got.append(t) or True)
+    async with running(tmp_path, Rec()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await app.main.receive({"type": "answer", "text": "first"})
+        await app.main.receive({"type": "answer", "text": "second"})
+        await pilot.pause()
+        first = list(app.query(Answer))[0]
+        await pilot.click(first, offset=(3, 0))
+        await pilot.pause()
+        assert got == ["first"]

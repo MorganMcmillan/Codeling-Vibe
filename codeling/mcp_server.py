@@ -36,6 +36,9 @@ def audited(fn):
     return wrap
 
 
+SCOPE = ("*.py", "*.md", "docs/*")  # the files an edit may touch; keep in step with daemon.SCOPE
+
+
 def safe(rel: str) -> Path:
     p = (ROOT / rel).resolve()
     if not p.is_relative_to(ROOT):
@@ -112,8 +115,8 @@ def read_range(path: str, start: int, end: int, text: str = "") -> str:
 
 
 @tool
-def grep(pattern: str, path: str = ".") -> str:
-    """Regex search in Python files (ripgrep); returns path:line: text."""
+def grep(pattern: str, path: str = ".", cursor: int = 0) -> str:
+    """Regex search in Python files (ripgrep); returns path:line: text. Leave cursor at 0 unless a result gave a next_cursor (a character offset, not a line number)."""
     if not shutil.which("rg"):
         return capped("grep needs ripgrep (rg) installed")
     rg = Ripgrepy(pattern, str(safe(path))).json().no_ignore().auto_hybrid_regex().glob("*.py")  # hybrid: lookarounds and backreferences fall back to PCRE2
@@ -124,14 +127,26 @@ def grep(pattern: str, path: str = ".") -> str:
     except (RuntimeError, ValueError):  # a regex rg cannot parse leaves it no output to decode
         return capped(f"grep failed: ripgrep could not run the pattern {pattern!r}; check the regex")
     hits = sorted((Path(m["data"]["path"]["text"]).relative_to(ROOT), m["data"]["line_number"], m["data"]["lines"]["text"].strip()) for m in found if m["type"] == "match")
-    return capped("\n".join(f"{p}:{n}: {t}" for p, n, t in hits))
+    defs = {}  # file -> (start, end, name) of every function/class, so a hit can say which one it is in
+
+    def inside(p, n):
+        if p not in defs:
+            try:
+                defs[p] = [(d.lineno, d.end_lineno, d.name) for d in ast.walk(ast.parse((ROOT / p).read_text())) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            except (SyntaxError, UnicodeDecodeError):
+                defs[p] = []
+        if (ROOT / p).read_text().splitlines()[n - 1].lstrip().startswith("@") and (after := [d for d in defs[p] if n < d[0] <= n + 6]):  # a decorator line: say what it decorates
+            return f"  [decorates {min(after)[2]}]"
+        within = [d for d in defs[p] if d[0] < n <= d[1]]  # d[0] < n: the def line itself already names it
+        return f"  [in {min(within, key=lambda d: d[1] - d[0])[2]}]" if within else ""
+    return capped("\n".join(f"{p}:{n}: {t}{inside(p, n)}" for p, n, t in hits), cursor)
 
 
 @tool
 def edit_range(path: str, start: int, end: int, new_text: str, base_hash: str = "", mode: str = "strict", lock_start: int = 0, lock_end: int = 0, text: str = "") -> str:
     """Propose replacing lines start..end with new_text. Writes nothing; the user approves. base_hash, mode, lock_* and text are filled in by the app."""
     lock = Lock(lock_start, lock_end, mode) if lock_start else None
-    prop = _edit_range(path, source(path, text), start, end, new_text, base_hash, mode, lock, ("*.py", "docs/*"))
+    prop = _edit_range(path, source(path, text), start, end, new_text, base_hash, mode, lock, SCOPE)
     return json.dumps({"proposal": as_dict(prop)})
 
 
@@ -147,7 +162,7 @@ def insert_after(path: str, inserts: list[dict], base_hash: str = "", mode: str 
     if all(not ls[i - 1].strip() for i in range(lo, min(hi, len(ls)) + 1)):  # an empty file, or only blank lines locked: nothing to anchor on, so the text goes there
         new = "\n".join(textwrap.dedent(str(it.get("new_text", ""))).strip("\n") for it in inserts) + "\n"
         lock = Lock(lock_start, lock_end, mode) if lock_start else None
-        prop = _edit_range(path, text, lo, max(lo, min(hi, len(ls))), new, base_hash, mode, lock, ("*.py", "docs/*"))
+        prop = _edit_range(path, text, lo, max(lo, min(hi, len(ls))), new, base_hash, mode, lock, SCOPE)
         return json.dumps({"proposal": as_dict(prop)})
     add: dict[int, str] = {}
     for it in inserts:
@@ -162,7 +177,7 @@ def insert_after(path: str, inserts: list[dict], base_hash: str = "", mode: str 
     first, last = min(add), max(add)  # one proposal covering every insertion point
     new_text = "".join(ls[i - 1] + "\n" + add.get(i, "") for i in range(first, last + 1))
     lock = Lock(lock_start, lock_end, mode) if lock_start else None
-    prop = _edit_range(path, text, first, last, new_text, base_hash, mode, lock, ("*.py", "docs/*"))
+    prop = _edit_range(path, text, first, last, new_text, base_hash, mode, lock, SCOPE)
     return json.dumps({"proposal": as_dict(prop)})
 
 
@@ -193,7 +208,7 @@ def delete_lines(path: str, first_text: str, last_text: str = "", base_hash: str
     if not ends:
         raise Rejection("bad_range", "last_text not found after first_text")
     lock = Lock(lock_start, lock_end, mode) if lock_start else None
-    prop = _edit_range(path, text, first, ends[0], "", base_hash, mode, lock, ("*.py", "docs/*"), warn_shrink=False)  # deleting is what was asked for
+    prop = _edit_range(path, text, first, ends[0], "", base_hash, mode, lock, SCOPE, warn_shrink=False)  # deleting is what was asked for
     return json.dumps({"proposal": as_dict(prop)})
 
 
