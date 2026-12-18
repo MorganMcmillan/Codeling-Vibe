@@ -5,6 +5,7 @@ Enter jumps to the prompt (Esc comes back), F2 strict/highlight, F5 edit mode, C
 import asyncio
 import difflib
 import json
+import re
 import sys
 import time
 import uuid
@@ -65,13 +66,29 @@ class HistoryInput(Input):
 SCROLLOFF = 3  # rows kept between the cursor and the top / bottom edge while scrolling
 
 
+REF = re.compile(r"(?<![\w./-])([\w./-]+\.\w+):(\d+)(?!\d)")  # path:line, as the grep modes print it
+
+
+def linkify(text):
+    """The model's text with every path:line underlined; Ctrl+click opens it (see Answer.on_click). Text, never markup: the model's words stay plain."""
+    out = Text(text)
+    for m in REF.finditer(text):
+        out.stylize(Style(underline=True, meta={"ref": (m.group(1), int(m.group(2)))}), m.start(), m.end())
+    return out
+
+
 class Answer(Static):
-    """A model answer in the log; clicking its blue "model:" label copies the answer."""
+    """A model answer in the log; clicking its blue "model:" label copies the answer, Ctrl+click on a path:line opens that file there."""
 
     def __init__(self, label, text):
         super().__init__(label)
-        self.tooltip = "Click \"model:\" to copy this answer"
+        self.tooltip = "Click \"model:\" to copy this answer. Ctrl+click a file:line to open it."
         self.text = text
+
+    def on_click(self, e):
+        if e.ctrl and (ref := e.style.meta.get("ref")):
+            e.stop()
+            self.app.goto_ref(*ref)
 
     def action_copy(self):
         self.notify("Copied the answer." if clip.copy(self.text) else "No system clipboard tool found.")
@@ -388,7 +405,7 @@ class EditorPane(Vertical):
             self.log_line(Text(m["text"], style="dim"))
         elif t == "answer":
             self.last_output = m["text"]
-            label = Text.assemble((" model: ", Style(color="cyan", bold=True, meta={"@click": "copy"})), m["text"])
+            label = Text.assemble((" model: ", Style(color="cyan", bold=True, meta={"@click": "copy"})), linkify(m["text"]))
             self.log_line(label, Answer(label, m["text"]))
         elif t == "no_proposal":
             self.log_line(Text("no proposal produced", style="yellow"))
@@ -764,6 +781,7 @@ class CodelingApp(App):
         self.register = []  # yanked lines, shared by every editor
         self.last_search = ("", 1)  # (pattern, direction) of the last / or ?, for n and N
         self.panes: dict[str, EditorPane] = {}
+        self.pending_line = None  # (path, line) to put the cursor on once that file has loaded
         self.files: list[str] = []
 
     def compose(self) -> ComposeResult:
@@ -795,6 +813,22 @@ class CodelingApp(App):
     def action_open_file(self):
         """Ctrl+O: type a project file name; Right (End) accepts the grey completion."""
         self.push_screen(NameScreen("Open file", files=self.files), lambda name: name and asyncio.create_task(self.open_path(name)))
+
+    def goto_ref(self, path, line):
+        """Open `path` in the main editor with the cursor on `line` (1-based). The file you are editing is never replaced while it has unsaved changes."""
+        main = self.main
+        if main.path == path:
+            return self.show_line(line)
+        if main.ed.modified:
+            return main.log_line(Text(f"Save {main.path} (Ctrl+S) before opening {path}.", style="yellow"))
+        self.pending_line = (path, line)
+        asyncio.create_task(self.open_path(path))
+
+    def show_line(self, line):
+        ed = self.main.ed
+        ed.set_cursor(max(ed.lo, min(ed.hi, line - 1)))
+        self.main.redraw()
+        self.main.scroll_view("z")
 
     async def open_path(self, path):
         if self.main.ed.modified:
@@ -974,6 +1008,9 @@ class CodelingApp(App):
                 self.show_files()
             elif t == "file":
                 self.main.load(m["path"], m["text"], m["hash"])
+                if self.pending_line and self.pending_line[0] == m["path"]:
+                    self.show_line(self.pending_line[1])
+                self.pending_line = None
             elif pane := self.panes.get(m.get("ref")):
                 await pane.receive(m)
             elif t == "error":

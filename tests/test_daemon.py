@@ -731,3 +731,14 @@ def test_grep_feedback_says_when_the_result_was_cut_off():
     from codeling.agent import grep_feedback
     assert "CUT OFF" in grep_feedback("x", json.dumps({"text": "a.py:1: x", "next_cursor": 2000}))
     assert "CUT OFF" not in grep_feedback("x", json.dumps({"text": "a.py:1: x", "next_cursor": None}))
+
+
+async def test_a_grep_result_cut_at_the_cap_is_followed_to_the_end_in_code(tmp_path):
+    model = Script(call("grep", pattern="def"), {"content": "ok"})
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "big.py").write_text("".join(f"def f{i:03d}_{'x' * 60}(): pass\n" for i in range(60)))  # about 4000 characters of hits
+    await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="q")))
+    await until(ws, "answer", "error")
+    fed = model.last[-1]["content"]
+    assert "f059_" in fed and "CUT OFF" not in fed
+    srv.close()

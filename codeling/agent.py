@@ -334,7 +334,7 @@ def unverified(answer, seen):
 
 
 def pattern_parts(pattern):
-    """`retry_limit` -> `retry|limit`: the words of a snake_case guess, for when the whole guess matches nothing. None when there is nothing to split."""
+    """`zebra_count` -> `zebra|count`: the words of a snake_case guess, for when the whole guess matches nothing. None when there is nothing to split."""
     parts = [w for w in re.split(r"[^A-Za-z0-9]+", pattern) if len(w) >= 3]
     return "|".join(parts) if len(parts) > 1 and "|" not in pattern else None
 
@@ -417,6 +417,12 @@ async def ask(model, session, prompt, lock, path, buffer, emit, think=False, for
             seen.update(f"{args.get('path')}:{n}" for n in range(args.get("start", 0), args.get("end", 0) + 1))
         if name == "grep":
             grepped.add(args.get("pattern"))
+        for _ in range(2 if name == "grep" and raw.startswith("{") else 0):  # a result cut at the tool's cap: follow the cursor here, because models ignore "more results"
+            got = json.loads(raw)
+            if not got.get("next_cursor"):
+                break
+            more = json.loads((await session.call_tool("grep", args | {"cursor": got["next_cursor"]})).content[0].text)
+            raw = json.dumps({"text": got["text"] + more["text"], "next_cursor": more.get("next_cursor")})
         if name == "grep" and raw.startswith("{") and not json.loads(raw).get("text", "").strip() and (parts := pattern_parts(args["pattern"])) and parts not in grepped:
             await emit(f"(no matches for {args['pattern']!r}; searching its words instead: {parts})")
             args["pattern"], grepped = parts, grepped | {parts}

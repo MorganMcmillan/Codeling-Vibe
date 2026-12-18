@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.widgets import Button, Collapsible, Input, OptionList, Static
 
 from codeling.agent import Model
-from codeling.app import CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
+from codeling.app import Answer, CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
 from codeling.daemon import Daemon
 
 
@@ -675,3 +675,38 @@ async def test_plan_mode_shows_the_plan_and_approving_runs_the_executor(tmp_path
         await pilot.press("enter")
         await wait(pilot, lambda: "Save a contact." in read(root))
         assert app.settings["executor"] == "local"
+
+
+async def test_ctrl_click_on_a_file_line_in_an_answer_opens_it_there(tmp_path):
+    async with running(tmp_path, Answerer()) as (app, pilot, root, d):
+        await open_file(app, pilot)  # contacts.py
+        text = "It is at contacts_output.py:5 and at contacts.py:8."
+        await app.main.receive({"type": "answer", "text": text})
+        await pilot.pause(0.2)
+        ans = app.main.query(Answer).last()
+        x = len(" model: It is at ") + 3  # inside "contacts_output.py:5"
+        await pilot.click(ans, offset=(x, 0))  # a plain click does nothing
+        await pilot.pause(0.3)
+        assert app.main.path == "contacts.py"
+        await pilot.click(ans, offset=(x, 0), control=True)
+        await wait(pilot, lambda: app.main.path == "contacts_output.py")
+        assert app.main.ed.row == 4  # line 5
+        await app.main.receive({"type": "answer", "text": text})
+        await pilot.pause(0.2)
+        ans = app.main.query(Answer).last()
+        await pilot.click(ans, offset=(len(" model: It is at contacts_output.py:5 and at ") + 3, 0), control=True)
+        await wait(pilot, lambda: app.main.path == "contacts.py")
+        assert app.main.ed.row == 7  # line 8
+
+
+async def test_ctrl_click_will_not_replace_a_file_with_unsaved_changes(tmp_path):
+    async with running(tmp_path, Answerer()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await pilot.press("i", "x", "escape")  # an unsaved edit
+        assert app.main.ed.modified
+        await app.main.receive({"type": "answer", "text": "see contacts_output.py:5"})
+        await pilot.pause(0.2)
+        await pilot.click(app.main.query(Answer).last(), offset=(len(" model: see ") + 3, 0), control=True)
+        await pilot.pause(0.5)
+        assert app.main.path == "contacts.py" and app.main.ed.modified
+        assert any("Save contacts.py" in str(w.render()) for w in app.main.query("#log Static"))
