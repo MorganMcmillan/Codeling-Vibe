@@ -4,9 +4,11 @@ The frontend owns the text buffers; the daemon is stateless apart from running p
 Messages carry a `ref` naming the editor view they belong to, so replies find the right view.
 Usage: python -m codeling.daemon ROOT [--port 8765] [--model http://localhost:8080]"""
 import argparse
+import ast
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,9 +22,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from codeling.cloud import CloudModel
-from codeling.agent import HIDDEN, STRICT_HIDDEN, Model, ask, run_agent, to_openai
+from codeling import steps
+from codeling.agent import ADVISE_SYSTEM, HIDDEN, LOCATE_SYSTEM, PLAN_SYSTEM, SPEC_SYSTEM, STRICT_HIDDEN, Model, ask, run_agent, to_openai
 from codeling.index import Index
-from codeling.locks import Lock, text_hash
+from codeling.locks import Lock, apply_lines, text_hash
 from codeling.version import code_stamp
 
 SCOPE = ("*.py", "*.md", "docs/*")  # files a user save or a proposal may touch (any project file can be opened and read)
@@ -45,6 +48,7 @@ class Daemon:
         self.index_lock = threading.Lock()
         self.forces: dict[str, asyncio.Event] = {}  # per running prompt: set = "stop thinking and act now"
         self.tasks: dict[str, asyncio.Task] = {}  # running prompts by ref, so they can be cancelled
+        self.plan = ""  # the approved plan of the current agentic run
         self.notes: list[str] = []  # this session: one entry per question or proposal, oldest first
 
     def git(self, *args):
@@ -179,7 +183,7 @@ class Daemon:
                 return await send(type="answer", ref=ref, text=answer or "(the model gave no answer)")
             if m.get("edit") == "plan":  # the planner searches the codebase and writes a markdown plan; the TUI shows it and hands it to the executor
                 plan = await ask(self.model, session, m["prompt"], lock, m["path"], buffer, emit, think=m.get("think", False), force=force, ctx=ctx, memo=self.mentions(m["prompt"]) + self.memo(),
-                                 tools=(grep_tools or {}).get("grep_codebase"), scope="codebase", plan=True)
+                                 tools=(grep_tools or {}).get("grep_codebase"), scope="codebase", write=PLAN_SYSTEM)
                 if not plan.strip():
                     return await send(type="error", ref=ref, text="The planner wrote no plan. Press Up and Enter to retry.")
                 plans = self.root / PLAN_DIR  # inside the project, so the planner's grep and the plan's Tweak can reach it; the .gitignore keeps plans out of commits
@@ -189,11 +193,44 @@ class Daemon:
                 f.write_text(plan)
                 self.notes.append(f"Plan for {m['path']} lines {lock.start}-{lock.end}: {m['prompt']}\nYour plan:\n{plan[:600]}")
                 return await send(type="plan", ref=ref, text=plan, file=str(f.relative_to(self.root)))
+            if m.get("edit") == "locate":
+                self.plan = m["prompt"]  # the executor reads it with each step: the plan holds details the step's one-line task leaves out
+            if m.get("edit") == "locate":  # the approved plan becomes steps: where each edit goes, checked in code; the planner gets one retry with the problems
+                def read(rel):
+                    p = self.safe(rel)
+                    return p.read_text() if p.is_file() else None
+                feedback, found = "", None
+                for attempt in range(2):
+                    reply = await ask(self.model, session, m["prompt"], lock, m["path"], buffer, emit, think=m.get("think", False), force=force, ctx=ctx, memo=feedback,
+                                      tools=(grep_tools or {}).get("grep_codebase"), scope="codebase", write=LOCATE_SYSTEM)
+                    found = steps.parse(reply)
+                    problems = [found] if isinstance(found, str) else steps.check(found, read, m["prompt"])
+                    if not problems:
+                        return await send(type="steps", ref=ref, steps=found)
+                    await emit(f"the steps were refused: {'; '.join(problems)}")
+                    feedback = f"Your last reply was refused:\n{reply[:1500]}\nProblems: " + "; ".join(problems) + "\nWrite the corrected steps.\n\n"
+                return await send(type="error", ref=ref, text="The planner could not write usable steps: " + "; ".join(problems))
             model = self.executor(m)
             fmt = m.get("format", "tool")  # "block": the model replies with a code block and Codeling makes the edit_range call (replace and insert modes)
             kind = "replace" if fmt == "block" and m.get("edit", "replace") in ("replace", "insert") else m.get("edit", "replace")
+            tests = m.get("tests") or " ".join(re.findall(r"\btest_\w+", m["prompt"]))  # a planner that names the tests in the task text but not in its field
+            if not tests and m.get("executor") and (d := re.match(r"\s*(?:async\s+)?def\s+(\w+)", (buffer.splitlines() or [""])[max(lock.start - 1, 0)] if buffer.strip() else "")):
+                tests = f"test_{d.group(1)}"  # an agentic step on a function: its usual test_<function> tests
+            async def verify(p):  # the step names tests: run them on a scratch copy of the project with the edit applied
+                bad = await self.run_tests(m["path"], apply_lines(buffer, p["start"], p["end"], p["new_text"]), " or ".join(re.split(r"[,\s]+", tests.strip())))
+                if bad and model is not self.model:  # the bigger planner reads the failure and tells the smaller executor what is wrong
+                    advice = (await self.model.chat([{"role": "system", "content": ADVISE_SYSTEM}, {"role": "user", "content": f"Tests:\n```python\n{src}\n```\nTheir code:\n```python\n{p['new_text']}\n```\nFailure:\n{bad}"}], [], think=0)).get("content") or ""
+                    await emit(f"advice from the planner:\n{advice}")
+                    bad += f"\nThe planner says:\n{advice}"
+                return bad
+            src = self.tests_source(tests)
+            if src and model is not self.model:  # the planner writes the algorithm for the smaller executor, from the function and the tests
+                code = buffer.splitlines()[lock.start - 1] if buffer.strip() else ""  # the signature only
+                spec = (await self.model.chat([{"role": "system", "content": SPEC_SYSTEM}, {"role": "user", "content": f"Signature ({m['path']}):\n```\n{code}\n```\nTests:\n```python\n{src}\n```\nTask: {m['prompt']}" + (f"\nThe approved plan (use its algorithm if it passes the tests):\n{self.plan[:3000]}" if self.plan else "")}], [], think=0)).get("content") or ""
+                await emit(f"algorithm from the planner:\n{spec}")
+                m = m | {"prompt": f"{m['prompt']}\nFollow this algorithm:\n{spec}"} if spec.strip() else m
             p = await run_agent(model, session, tools[m["mode"], kind], m["prompt"], lock, m["path"], buffer, emit,
-                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx, fmt=fmt, memo=self.mentions(m["prompt"]) + self.memo())
+                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx, fmt=fmt, memo=self.mentions(m["prompt"]) + self.memo() + (f"The approved plan, of which this task is one step (the details of this step are in it):\n{self.plan[:3000]}\n\n" if self.plan and m.get("executor") else "") + (f"These tests must pass after your edit:\n```python\n{src}\n```\n\n" if src else ""), verify=verify if tests else None)
             if p:
                 self.notes.append(f"Task for {m['path']} lines {lock.start}-{lock.end}: {m['prompt']}\nYou proposed:\n{p['new_text'][:600]}")
             await (send(type="proposal", ref=ref, **p) if p else send(type="no_proposal", ref=ref))
@@ -207,6 +244,36 @@ class Daemon:
             self.tasks.pop(ref, None)
             self.forces.pop(ref, None)
 
+    def tests_source(self, names):
+        """The source of the tests a step names (by name or name prefix) plus the short helpers of their file, for the executor to read. "" when none are found."""
+        want, out = [n for n in re.split(r"[,\s]+", names.strip()) if n], []
+        for f in sorted(self.root.glob("**/test_*.py")):
+            if {".git", ".venv", ".codeling"} & set(f.relative_to(self.root).parts):
+                continue
+            try:
+                text = f.read_text()
+                top = [n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef)]
+            except (SyntaxError, UnicodeDecodeError, OSError):
+                continue
+            keep = [n for n in top if n.name.startswith("test_") and any(n.name.startswith(w) for w in want)]
+            if keep:  # shortcut: helpers are only the short top-level functions that are not tests
+                out += [ast.get_source_segment(text, n) for n in top if not n.name.startswith("test_") and n.end_lineno - n.lineno < 8] + [ast.get_source_segment(text, n) for n in keep]
+        return "\n\n".join(out)[:3000]
+
+    async def run_tests(self, rel, text, expr):
+        """None when the tests named by `expr` (a pytest -k expression) pass with `rel` holding `text`, else the end of pytest's output. Runs in a copy: the project is untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(self.root, tmp, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", ".codeling", "__pycache__", ".venv", "node_modules"))  # shortcut: copies the whole project, fine for small ones
+            (Path(tmp) / rel).write_text(text)
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-W", "ignore", "--tb=short", "-k", expr, cwd=tmp,
+                                                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            try:
+                out = (await asyncio.wait_for(proc.communicate(), 120))[0].decode(errors="replace")
+            except asyncio.TimeoutError:
+                proc.kill()
+                return "the tests took more than 120 seconds"
+        return None if proc.returncode in (0, 5) else out[-1500:]  # 5: no test matched, so nothing to check
+
     def executor(self, m):
         """The model for an edit: the one in use, unless a plan picked an executor ("local", or a cloud model id that comes with the key)."""
         e = m.get("executor")
@@ -218,7 +285,19 @@ class Daemon:
             await send(type="files", files=self.listing())
         elif t == "session.clear":
             self.notes.clear()
+            self.plan = ""
             await send(type="event", ref=ref, text="new session")
+        elif t == "shell":  # the user typed !command: run it in the project; its tail goes to the user and, as a note, to the model's next prompt
+            try:
+                proc = await asyncio.create_subprocess_shell(m["cmd"], cwd=self.root, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                raw = (await asyncio.wait_for(proc.communicate(), 120))[0]
+                code = proc.returncode
+            except asyncio.TimeoutError:
+                proc.kill()
+                raw, code = b"(stopped after 120 seconds)", -1
+            out = raw.decode(errors="replace")[-3000:]  # the end is where test summaries are
+            self.notes.append(f"The user ran `{m['cmd']}` in the project (exit {code}). Output:\n{out[-MEMO_CHARS // 2:]}")
+            await send(type="shell", ref=ref, cmd=m["cmd"], code=code, text=out)
         elif t == "model.use":  # the TUI picked a cloud model (with its key, kept only in memory here) or went back to the local one
             self.model = CloudModel(m["key"], m["cloud"]) if m.get("cloud") else self.local
             await send(type="event", ref=ref, text=f"model: {m['cloud'] or 'local'}")
@@ -273,7 +352,7 @@ async def main():
     ap.add_argument("--model", default="http://localhost:8080")
     a = ap.parse_args()
     d = Daemon(a.root, Model(a.model))
-    async with websockets.serve(d.serve, "localhost", a.port):
+    async with websockets.serve(d.serve, "localhost", a.port, origins=[None]):  # only programs, not web pages, may connect: the daemon can now run shell commands
         print(f"codeling daemon on ws://localhost:{a.port}, root {d.root}", flush=True)
         await asyncio.Future()
 

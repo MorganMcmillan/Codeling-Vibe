@@ -643,38 +643,109 @@ def test_format_defaults_to_code_blocks_and_the_settings_file_can_switch_it_back
     assert CodelingApp("ws://localhost:1", settings_path=tmp_path / "s.json").settings["format"] == "tool"
 
 
-class Planner:
-    """Writes a plan when it can grep (the planner), and an edit_range call otherwise (the executor). Records every prompt."""
-    def __init__(self):
-        self.prompts = []
+STEPS = [{"file": "contacts.py", "edit": "replace", "symbol": "save_contact", "task": "S1 mark it validated"},
+         {"file": "contacts.py", "edit": "insert", "symbol": "find_contact", "task": "S2 add a helper"},
+         {"file": "notes.py", "edit": "create", "task": "S3 write VALUE"}]
+
+
+class Agent:
+    """Plays all three roles, told apart by the system prompt: the planner (a plan, then the steps as JSON) and the executor (a tool call)."""
+    def __init__(self, steps=STEPS):
+        self.steps, self.tasks, self.calls = steps, [], 0
 
     async def chat(self, messages, tools, think=False, on_delta=None):
-        self.prompts.append(messages[-1]["content"])
-        if "grep" in {t["function"]["name"] for t in tools}:
-            return {"content": "## Goal\nAdd a docstring.\n## Steps\n1. Add it under the def line."}
-        return {"content": "", "tool_calls": [{"id": "1", "function": {"name": "edit_range", "arguments": {"new_text": DEF + DOC("Save a contact.") + LOAD}}}]}
+        self.calls += 1
+        system, user = messages[0]["content"], messages[-1]["content"]
+        if "You plan a code change" in system:
+            return {"content": "## Goal\nMark things validated."}
+        if "You turn a plan into steps" in system:
+            return {"content": "```json\n" + json.dumps(self.steps) + "\n```"}
+        self.tasks.append(user.rsplit("Task: ", 1)[1])
+        if "edit_range" in {t["function"]["name"] for t in tools}:  # a replace: the locked lines again, plus one comment
+            code = user.split("```\n", 1)[1].split("\n```", 1)[0]
+            call = ("edit_range", {"new_text": code + "\n    # validated\n"})
+        else:  # an insert into blank lines
+            call = ("insert_after", {"inserts": [{"new_text": "VALUE = 1\n" if "S3" in user else "def helper():\n    return 1\n"}]})
+        return {"content": "", "tool_calls": [{"id": "1", "function": {"name": call[0], "arguments": call[1]}}]}
 
 
-async def test_plan_mode_shows_the_plan_and_approving_runs_the_executor(tmp_path):
-    m = Planner()
-    async with running(tmp_path, m) as (app, pilot, root, d):
+async def plan_and_approve(app, pilot, agent):
+    await open_file(app, pilot)
+    assert not app.main.query_one("#executor").display  # only shown in plan mode
+    app.main.query_one("#editmode").value = "plan"
+    await pilot.pause()
+    assert app.main.query_one("#executor").display
+    app.main.query_one("#code").focus()
+    await highlight_save_contact(app, pilot)
+    await prompt(app, pilot, "mark things validated")
+    await wait(pilot, lambda: isinstance(app.screen, PlanScreen))
+    assert "the planner finds where each part goes" in str(app.screen.query_one("#head").render())
+    await pilot.press("enter")  # approve the plan: it becomes steps
+
+
+def on_step(app, n):
+    return lambda: isinstance(app.screen, ProposalScreen) and not isinstance(app.screen, PlanScreen) and app.screen.label == f"Step {n}/3"
+
+
+async def test_agentic_run_goes_through_the_steps_deny_skips_one_and_a_new_file_is_made(tmp_path):
+    agent = Agent()
+    async with running(tmp_path, agent) as (app, pilot, root, d):
+        await plan_and_approve(app, pilot, agent)
+        await wait(pilot, on_step(app, 1))
+        assert app.main.ed.sel() == (15, 25) and app.query_one("#editmode").value == "replace"  # all of save_contact is highlighted
+        assert [b.label for b in app.screen.query(Button)][-1] == "Stop run (S)" and "Deny: skip step" in str(app.screen.query_one("#deny").label)
+        await pilot.press("enter")
+        await wait(pilot, on_step(app, 2))
+        assert "# validated" in read(root) and app.query_one("#editmode").value == "insert"
+        assert app.main.ed.text().count("\n\n\n\n") >= 1 and app.main.ed.modified  # blank lines were opened after find_contact for the new code
+        await pilot.press("escape")  # deny: step 2 is skipped, and the lines opened for it go away again
+        await wait(pilot, on_step(app, 3))
+        assert app.main.path == "notes.py" and (root / "notes.py").exists()
+        await pilot.press("enter")
+        await wait(pilot, lambda: not app.main.job and (root / "notes.py").read_text() == "VALUE = 1\n")
+        assert "def helper" not in read(root) and "return None\n\n\ndef delete_contact" in read(root)  # nothing of step 2 reached the file
+        assert agent.tasks == ["S1 mark it validated", "S2 add a helper", "S3 write VALUE"]
+        log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
+        assert "skipped step 2: denied" in log and "run finished" in log
+
+
+async def test_stop_ends_the_run_and_lists_what_was_not_done(tmp_path):
+    agent = Agent()
+    async with running(tmp_path, agent) as (app, pilot, root, d):
+        await plan_and_approve(app, pilot, agent)
+        await wait(pilot, on_step(app, 1))
+        before = agent.calls
+        await pilot.press("s")
+        await wait(pilot, lambda: not app.main.job and not isinstance(app.screen, ProposalScreen))
+        await pilot.pause(0.5)
+        assert agent.calls == before and not (root / "notes.py").exists() and "# validated" not in read(root)  # no later step was sent
+        log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
+        assert "run stopped by you; not done: replace contacts.py" in log and "create notes.py" in log
+
+
+async def test_an_anchor_that_does_not_resolve_when_its_step_runs_is_skipped_and_plan_mode_wants_a_saved_buffer(tmp_path):
+    agent = Agent([{"file": "notes.py", "edit": "create", "task": "S1 make it"}, {"file": "notes.py", "edit": "replace", "symbol": "foo", "task": "S2 change foo"}])
+    async with running(tmp_path, agent) as (app, pilot, root, d):
         await open_file(app, pilot)
-        assert not app.main.query_one("#executor").display  # only shown in plan mode
         app.main.query_one("#editmode").value = "plan"
-        await pilot.pause()
-        assert app.main.query_one("#executor").display
-        app.main.query_one("#executor").value = "local"
+        app.main.ed.lines.insert(0, "# unsaved")
+        app.main.ed.hi += 1
+        await prompt(app, pilot, "plan it")
+        await pilot.pause(0.5)
+        assert agent.calls == 0 and "Save first" in " ".join(str(w.render()) for w in app.main.query("#log Static"))  # nothing was sent
+        app.main.ed.lines.pop(0)
+        app.main.ed.hi -= 1
+        app.main.query_one("#prompt").value = ""
         app.main.query_one("#code").focus()
         await highlight_save_contact(app, pilot)
-        await prompt(app, pilot, "add a docstring")
+        await prompt(app, pilot, "plan it")
         await wait(pilot, lambda: isinstance(app.screen, PlanScreen))
-        assert "Approve runs it with local model on lines 16-17" in str(app.screen.query_one("#head").render())
-        await pilot.press("enter")  # approve the plan: the executor edits the same lines
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen) and not isinstance(app.screen, PlanScreen))
-        assert "Task: Implement this plan:\n\n## Goal\nAdd a docstring." in m.prompts[-1]
         await pilot.press("enter")
-        await wait(pilot, lambda: "Save a contact." in read(root))
-        assert app.settings["executor"] == "local"
+        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen) and app.screen.label == "Step 1/2")  # notes.py was checked only for existing later: foo is not there yet
+        await pilot.press("enter")
+        await wait(pilot, lambda: not app.main.job)
+        log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
+        assert "skipped step 2: symbol 'foo' not found in notes.py" in log and "run finished" in log and agent.tasks == ["S1 make it"]
 
 
 async def test_ctrl_click_on_a_file_line_in_an_answer_opens_it_there(tmp_path):
@@ -710,3 +781,13 @@ async def test_ctrl_click_will_not_replace_a_file_with_unsaved_changes(tmp_path)
         await pilot.pause(0.5)
         assert app.main.path == "contacts.py" and app.main.ed.modified
         assert any("Save contacts.py" in str(w.render()) for w in app.main.query("#log Static"))
+
+
+async def test_bang_runs_a_shell_command_and_logs_its_output(tmp_path):
+    async with running(tmp_path, Agent()) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await pilot.press("enter")
+        app.main.query_one("#prompt").value = "!echo hello-from-shell"
+        await pilot.press("enter")
+        await wait(pilot, lambda: "hello-from-shell" in " ".join(str(w.render()) for w in app.main.query("#log Static")))
+        assert "exit 0" in " ".join(str(w.render()) for w in app.main.query("#log Static"))

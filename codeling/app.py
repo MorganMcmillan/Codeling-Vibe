@@ -25,6 +25,7 @@ from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionLi
 from websockets.asyncio.client import connect
 
 from codeling import clip
+from codeling import steps
 from codeling.cloud import CLOUD_MODELS, check_key, load_key, save_key
 from codeling.launch import Launcher, models
 from codeling.locks import apply_lines
@@ -168,6 +169,7 @@ class EditorPane(Vertical):
         self.ed = Editor(text.splitlines(), window, register)
         self.lock = None  # (lo, hi) rows highlighted for the model, shown in teal
         self.live = self.busy_since = self.pending = None
+        self.job = self.job_cfg = None  # an agentic run (main pane only): the steps and where we are; job_cfg: (executor, key) chosen with the plan
         self.last_output = ""  # the model's latest answer, or its streamed text after an edit; F10 copies it
         self.disk_hash = ""
         self.z = False  # a "z" was just pressed, waiting for z / t / b
@@ -365,23 +367,30 @@ class EditorPane(Vertical):
     async def on_input_submitted(self, e):
         e.stop()
         value = e.value.strip()
+        if value.startswith("!") and value[1:].strip():  # a shell command, run in the project; the model sees its output on the next prompt
+            e.input.remember(value)
+            e.input.value = ""
+            self.log_line(Text.assemble(("$ ", "bold"), value[1:].strip()))
+            return await self.app.send(type="shell", ref=self.ref, cmd=value[1:].strip())
         if not self.path or not value:
             return
+        if self.edit == "plan" and self.ed.modified:
+            return self.log_line(Text("Save first (Ctrl+S): the plan's steps open and save files.", style="yellow"))
         lo, hi = self.ed.sel()
         e.input.remember(value)
         e.input.value = ""
         self.log_line(Text.assemble(("you", "bold"), f" ({self.mode} {lo + 1}-{hi + 1}): {value}"))
         await self.send_prompt(value, lo, hi, self.edit)
 
-    async def send_prompt(self, value, lo, hi, edit, **extra):
+    async def send_prompt(self, value, lo, hi, edit, mode=None, **extra):
         self.lock = (lo, hi)
         self.redraw()
         await self.start_live()
-        await self.app.send(type="prompt", ref=self.ref, path=self.path, start=lo + 1, end=hi + 1, mode=self.mode, edit=edit, prompt=value,
+        await self.app.send(type="prompt", ref=self.ref, path=self.path, start=lo + 1, end=hi + 1, mode=mode or self.mode, edit=edit, prompt=value,
                             text=self.ed.text(), think=self.app.settings["think"], attempts=self.app.settings["attempts"], format=self.app.settings["format"], **extra)
 
     def run_plan(self, res, lock, executor, file):
-        """The plan popup closed. Approved: the executor model carries out the plan (tweaks included) on the lines it was made for, as a normal edit."""
+        """The plan popup closed. Approved: the planner turns the plan (tweaks included) into steps, then the executor does them one at a time (see receive "steps")."""
         if not res or res[0] != "approve":
             return self.log_line(Text("denied", style="yellow"))
         cloud = executor != "local"
@@ -389,8 +398,75 @@ class EditorPane(Vertical):
         if cloud and not (key := load_key()):
             return self.log_line(Text("The executor is a Claude model: set an Anthropic API key in settings (F7) first.", style="red"))
         asyncio.create_task(self.app.send(type="plan.save", path=file, text=res[1]))  # the file keeps the plan as it was approved
-        self.log_line(Text(f"running the plan with {EXECUTOR_NAMES[executor]} on lines {lock[0] + 1}-{lock[1] + 1}", style="dim"))
-        asyncio.create_task(self.send_prompt(f"Implement this plan:\n\n{res[1]}", *lock, "replace", executor=executor, **({"key": key} if cloud else {})))
+        self.job_cfg = (executor, key if cloud else None)
+        self.log_line(Text(f"finding where each part of the plan goes; then {EXECUTOR_NAMES[executor]} does the steps one at a time", style="dim"))
+        asyncio.create_task(self.send_prompt(res[1], *lock, "locate"))
+
+    # --- an agentic run: the steps of an approved plan, one proposal at a time ---
+    def close_opened(self):  # the blank lines opened for an insert that was not applied go away again
+        if self.job and self.job["opened"]:
+            at, n = self.job["opened"]
+            del self.ed.lines[at : at + n]
+            self.ed.hi = len(self.ed.lines) - 1
+            self.job["opened"] = None
+            self.redraw()
+
+    def end_run(self, why):
+        if self.job:
+            self.close_opened()
+            left = self.job["steps"][self.job["i"] :]
+            self.log_line(Text(f"run {why}" + (f"; not done: " + "; ".join(f"{s['edit']} {s['file']}: {s['task'][:60]}" for s in left) if left else ""), style="yellow"))
+            self.job = None
+
+    async def skip_step(self, why):
+        self.close_opened()
+        self.log_line(Text(f"skipped step {self.job['i'] + 1}: {why}", style="yellow"))
+        self.job["i"] += 1
+        await self.next_step()
+
+    async def next_step(self):
+        r = self.job
+        if r["i"] >= len(r["steps"]):
+            self.job = None
+            return self.log_line(Text("run finished", style="green"))
+        s, r["wait"] = r["steps"][r["i"]], None
+        if s["edit"] == "create":  # the daemon makes the file and the app opens it; the step goes on when it has loaded
+            r["wait"] = "file"
+            await self.app.send(type="file.create", ref=self.ref, path=s["file"])
+        elif s["file"] != self.path:
+            r["wait"] = "file"
+            await self.app.send(type="file.get", ref=self.ref, path=s["file"])
+        else:
+            await self.do_step()
+
+    async def do_step(self):
+        """Highlight where this step goes, set its edit mode, and ask the executor: what the user would do by hand."""
+        r = self.job
+        s, ed, kind = r["steps"][r["i"]], self.ed, r["steps"][r["i"]]["edit"]
+        r["wait"] = None
+        anchor = (s.get("symbol"), s.get("line"))
+        found = steps.span(ed.text(), self.path, *anchor) if any(anchor) else None
+        if isinstance(found, str):
+            return await self.skip_step(found)
+        if kind in ("replace", "delete"):
+            lo, hi = found[0] - 1, found[1] - 1
+        elif not ed.text().strip():  # an empty file: the lock is its one blank line
+            lo = hi = 0
+        else:  # a new definition: open blank lines after the anchor (or at the end) and lock the last of them
+            at = found[1] if found else len(ed.lines)
+            gap = ["", ""] if self.path.endswith(".py") else [""]
+            ed.lines[at:at] = gap + [""]
+            ed.hi, r["opened"] = len(ed.lines) - 1, (at, len(gap) + 1)
+            lo = hi = at + len(gap)
+        ed.set_cursor(lo)
+        ed.set_cursor(hi, extend=True)
+        mode = "insert" if kind == "create" else kind
+        self.edit = self.query_one("#editmode", Select).value = mode
+        self.redraw("z")
+        executor, key = r["executor"], r["key"]
+        self.log_line(Text.assemble(("step ", "bold"), f"{r['i'] + 1}/{len(r['steps'])} ({kind} {s['file']}): {s['task']}"))
+        await self.send_prompt(s["task"], lo, hi, mode, mode="strict", executor=executor, tests=str(s.get("tests") or (f"test_{s['symbol'].split('.')[-1]}" if s.get("symbol") else "")),  # no tests named: the usual test_<function> ones
+                                **({"key": key} if key else {}))
 
     async def save(self):
         await self.app.send(type="file.save", ref=self.ref, path=self.path, text=self.ed.text(), disk_hash=self.disk_hash, source="user", summary="edit")
@@ -403,17 +479,30 @@ class EditorPane(Vertical):
             self.live_append(m["sub"], m["text"])
         elif t == "event":
             self.log_line(Text(m["text"], style="dim"))
+        elif t == "shell":
+            self.log_line(Text(m["text"].rstrip() or "(no output)"))
+            self.log_line(Text(f"exit {m['code']}; ask the model about it, it has seen the output", style="green" if m["code"] == 0 else "red"))
         elif t == "answer":
             self.last_output = m["text"]
             label = Text.assemble((" model: ", Style(color="cyan", bold=True, meta={"@click": "copy"})), linkify(m["text"]))
             self.log_line(label, Answer(label, m["text"]))
         elif t == "no_proposal":
             self.log_line(Text("no proposal produced", style="yellow"))
+            if self.job:
+                await self.skip_step("the model produced no proposal")
         elif t == "cancelled":
             self.log_line(Text("stopped", style="yellow"))
+            self.end_run("stopped")
         elif t == "error":
             self.pending = None
             self.log_line(Text(m["text"], style="red"))
+            self.end_run("stopped by an error")
+        elif t == "steps":
+            executor, key = self.job_cfg
+            for n, s in enumerate(m["steps"], 1):
+                self.log_line(Text(f"{n}. {s['edit']} {s['file']} {s.get('symbol') or s.get('line') or ''}: {s['task']}", style="dim"))
+            self.job = dict(steps=m["steps"], i=0, wait=None, opened=None, executor=executor, key=key)
+            await self.next_step()
         elif t == "audit":
             for r in m["rows"]:
                 self.log_line(Text.assemble(("audit ", "cyan"), f"{r['ts']} {r['tool']} {r['outcome']} {r['bytes']}B"))
@@ -422,7 +511,8 @@ class EditorPane(Vertical):
             ex = self.app.settings["executor"]
             self.app.push_screen(PlanScreen(m, self.lock, EXECUTOR_NAMES[ex]), lambda res, lock=self.lock, f=m["file"]: self.run_plan(res, lock, ex, f))
         elif t == "proposal":
-            self.app.push_screen(ProposalScreen(m, self.ed.text(), self.path, self.mode, self.edit), lambda res, p=m: self.decided(res, p))
+            label = f"Step {self.job['i'] + 1}/{len(self.job['steps'])}" if self.job else None
+            self.app.push_screen(ProposalScreen(m, self.ed.text(), self.path, self.mode, self.edit, label), lambda res, p=m: self.decided(res, p))
         elif t == "saved":
             self.disk_hash = m["hash"]
             if self.pending:
@@ -432,11 +522,20 @@ class EditorPane(Vertical):
                 self.ed.mark_saved()
                 self.redraw()
             self.log_line(Text.assemble(("saved ", "green"), m["commit"]))
+            if self.job and self.job["wait"] == "save":  # the step's edit is on disk: the next one
+                self.job["i"] += 1
+                await self.next_step()
 
     def decided(self, res, p):
+        if self.job and res and res[0] == "stop":
+            return self.end_run("stopped by you")
         if not res or res[0] != "approve":
             self.log_line(Text("denied", style="yellow"))
+            if self.job:
+                asyncio.create_task(self.skip_step("denied"))
             return
+        if self.job:
+            self.job["wait"], self.job["opened"] = "save", None  # the blank lines are part of the saved text now
         _, after, win = res
         nl = p.get("new_lock")
         lock = (nl["start"] - 1, nl["end"] - 1) if nl else None
@@ -450,11 +549,11 @@ class EditorPane(Vertical):
 class ProposalScreen(ModalScreen):
     """A proposed edit. Tweak opens an editor on the proposed text; what you do there becomes the new proposal. Tweaks nest."""
 
-    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak")]
+    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak"), ("s", "stop", "stop the run")]
 
-    def __init__(self, p, before, path, mode, edit):
+    def __init__(self, p, before, path, mode, edit, label=None):
         super().__init__()
-        self.p, self.before, self.path, self.mode, self.edit = p, before, path, mode, edit
+        self.p, self.before, self.path, self.mode, self.edit, self.label = p, before, path, mode, edit, label  # label: "Step 2/5" in an agentic run, else None
         self.after = apply_lines(before, p["start"], p["end"], p["new_text"])
         n = max(1, len(p["new_text"].splitlines()))
         self.win = (p["start"] - 1, p["start"] + n - 2)  # the proposed lines, 0-based; a tweak can only change these
@@ -478,7 +577,9 @@ class ProposalScreen(ModalScreen):
             with Horizontal(id="buttons"):
                 yield Button("Approve (Enter)", id="approve", variant="success")
                 yield Button("Tweak (Space)", id="tweak_btn", variant="warning")
-                yield Button("Deny (Esc)", id="deny", variant="error")
+                yield Button("Deny (Esc)" if not self.label else "Deny: skip step (Esc)", id="deny", variant="error")
+                if self.label:
+                    yield Button("Stop run (S)", id="stoprun")
 
     def on_mount(self):
         for b in self.query(Button):
@@ -498,10 +599,14 @@ class ProposalScreen(ModalScreen):
     def action_deny(self):
         self.dismiss(("deny", None, None))
 
+    def action_stop(self):  # only in an agentic run: end it here, the rest of the steps are not done
+        if self.label:
+            self.dismiss(("stop", None, None))
+
     def refresh_view(self):
         p, err = self.p, self.error()
         self.query_one("#head", Static).update(Text.assemble(
-            ("OUTSIDE HINT ", "bold red") if p.get("flagged") else "", (p["summary"], "bold"), (" (tweaked)", "italic") if self.tweaked else ""))
+            (f"{self.label}  ", "bold magenta") if self.label else "", ("OUTSIDE HINT ", "bold red") if p.get("flagged") else "", (p["summary"], "bold"), (" (tweaked)", "italic") if self.tweaked else ""))
         warn = self.query_one("#warn", Static)
         if err:
             warn.update(Text.assemble(("MALFORMED: ", "bold red"), f"{err}. Approve is disabled until it compiles. Press Tweak to fix it by hand, "
@@ -515,7 +620,7 @@ class ProposalScreen(ModalScreen):
         self.query_one("#approve", Button).disabled = bool(err)
 
     def on_button_pressed(self, e):
-        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny}[e.button.id]()
+        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny, "stoprun": self.action_stop}[e.button.id]()
 
     def back_from_tweak(self, res):
         if res:
@@ -528,7 +633,7 @@ class PlanScreen(ProposalScreen):
     """A plan from Plan mode, rendered as markdown. Approve hands it to the executor model; Tweak edits the plan text by hand."""
 
     def __init__(self, m, lock, executor):
-        summary = f"Plan ({m['file']}). Approve runs it with {executor} on lines {lock[0] + 1}-{lock[1] + 1}."
+        summary = f"Plan ({m['file']}). Approve: the planner finds where each part goes, then {executor} does the steps one at a time."
         super().__init__({"start": 1, "end": 0, "new_text": m["text"], "summary": summary}, "", m["file"], "highlight", "replace")  # the real path: Tweak can prompt the model on it
 
     def refresh_view(self):
@@ -754,7 +859,7 @@ class CodelingApp(App):
     #settings {width: 80; height: auto; background: $surface; border: thick $accent; padding: 1;}
     #settings Static {margin-bottom: 1;} Slider {height: 2; margin-bottom: 1;} Slider:focus {background: $boost;}
     #modal {width: 95%; height: 95%; background: $surface; border: thick $accent; padding: 1;}
-    #body {height: 1fr;} #buttons {height: 3;}
+    #body {height: 1fr;} #buttons {height: 3;} #stoprun {background: purple; color: white;}
     #diff, #head {height: auto;} #warn {height: auto; margin-bottom: 1;}
     ModalScreen {align: center middle;}
     """
@@ -1011,6 +1116,8 @@ class CodelingApp(App):
                 if self.pending_line and self.pending_line[0] == m["path"]:
                     self.show_line(self.pending_line[1])
                 self.pending_line = None
+                if self.main.job and self.main.job["wait"] == "file":
+                    await self.main.do_step()
             elif pane := self.panes.get(m.get("ref")):
                 await pane.receive(m)
             elif t == "error":

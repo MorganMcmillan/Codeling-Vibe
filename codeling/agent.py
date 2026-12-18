@@ -182,8 +182,8 @@ def context(buffer, lock, header=12, outline=20):
     return f"Context from the rest of the file, read-only (you cannot change these lines; do not repeat them in an edit):\n{body}\n\n" if body else ""
 
 
-async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None, fmt="tool", memo=""):
-    """Returns a proposal dict, or None. `buffer` is the editor's text (what the user sees, saved or not); `lock` is a locks.Lock.
+async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max_steps=6, think=False, edit="replace", fail_limit=2, force=None, ctx=None, fmt="tool", memo="", verify=None, verify_limit=3):
+    """Returns a proposal dict, or None. `verify(proposal)` (async) gives the failure text of the tests run on the edit, or None when they pass; a failure goes back to the model, up to `verify_limit` times, and then the proposal is returned with the failure in its summary. `buffer` is the editor's text (what the user sees, saved or not); `lock` is a locks.Lock.
     After `fail_limit` failed attempts in a row, if the last syntax-error draft exists it is returned with `malformed` set,
     so the user can fix it by hand instead of getting nothing. `force` is an asyncio.Event: when set, the model's thinking is cut short."""
     base_hash, strict = text_hash(buffer), lock.mode == "strict"
@@ -196,7 +196,7 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
         {"role": "system", "content": ("" if think else "/no_think ") + (block_system(path) if block else SYSTEMS[edit]) + LINES_FROM_ONE + (note if think else "")},
         {"role": "user", "content": f"File {path}, locked lines {lock.start}-{lock.end}:\n{fence}\n{code}\n{fence}\n{context(buffer, lock) if ctx is None else ctx}{memo}Task: {prompt}"},
     ]
-    fails, draft = 0, None
+    fails, draft, vfails = 0, None, 0
 
     async def handoff():  # True when the model has failed enough in a row and we hold a malformed draft to give the user
         if fails >= fail_limit and draft:
@@ -273,7 +273,16 @@ async def run_agent(model, session, tools, prompt, lock, path, buffer, emit, max
         raw = res.content[0].text
         data = json.loads(raw) if raw.startswith("{") else {}
         if "proposal" in data:
-            return data["proposal"]
+            bad = verify and await verify(data["proposal"])
+            if not bad:
+                return data["proposal"]
+            vfails += 1
+            await emit(f"the tests fail on that edit (try {vfails}/{verify_limit}):\n{bad}")
+            if vfails >= verify_limit:
+                return data["proposal"] | {"summary": f"{data['proposal'].get('summary', '')} NOT VERIFIED, the tests still fail: {bad[-300:]}".strip()}
+            raw = f"The tests fail with your edit:\n{bad}\nRead the failure, work out what the code must do, then " + ("reply with the corrected code block." if block else "call the tool again.")
+            messages.append({"role": "user", "content": raw})
+            continue
         if "rejected" in data:
             fails += 1
             draft = data.get("draft") or draft
@@ -299,10 +308,28 @@ GREP_AFTER = "\n\nAnswer from these results only. If they do not contain the ans
 GREP_NONE = " found no matches. Call grep again with one identifier, or several guesses at once with |."
 
 
-PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry out your plan on the selected lines, so it must be easy to follow. You cannot see the project, only the lines you are given. "
+PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry it out one place at a time, so it must be easy to follow. You cannot see the project, only the lines you are given. "
                "Your FIRST reply must be a call to the grep tool (a regex for identifiers from the request, several guesses at once with |, names as they appear in code); use read_range on a hit for the lines around it. "
                "When you know enough, reply with the plan in markdown and nothing else: ## Goal (one or two sentences), ## Where (the files and functions to change, citing path:line), "
-               "## Steps (numbered, one concrete change each, using the real names you found), ## Check (how to tell it works). Short snippets only, never the full code." + LINES_FROM_ONE)
+               "## Steps (numbered, one concrete change each, using the real names you found; say exactly what the new code must do, with the numbers, text and order from the request or the tests, not just \"fix X\"), ## Check (how to tell it works). Short snippets only, never the full code." + LINES_FROM_ONE)
+
+
+LOCATE_SYSTEM = ("You turn a plan into steps for a smaller model that makes ONE edit per step, in order. You cannot see the project. "
+                 "Your FIRST reply must be a call to the grep tool (a regex for identifiers from the plan, several guesses at once with |, names as they appear in code); use read_range on a hit for the lines around it. "
+                 "Then reply with ONLY a ```json block: a list of steps, each {\"file\": path, \"edit\": \"replace\" | \"insert\" | \"delete\" | \"create\", \"symbol\": a function or class name (Class.method for a method), "
+                 "or \"line\": one existing line copied exactly, \"task\": what to do, \"tests\": optional, the names of the tests that must pass after this step (a shared prefix like test_gain_xp is fine)}. "
+                 "replace and delete need a symbol or a line: the whole function or class (or that one line) is what the edit may change. To change code inside a function, replace the whole function; to add a method, replace the method it should follow and ask for both. "
+                 "insert adds a NEW top-level definition after the symbol (or at the end of the file when there is no symbol or line). create makes a new empty file (give it an extension) and writes its task into it; later steps may then use that file. "
+                 "If tests are named, read them (grep, then read_range) and write the exact rule they check into each task as numbered steps of pseudo-code (the formulas, the order of updates, the exact wording of messages), because the smaller model cannot work it out from the tests. Write one step for EVERY function or class the plan says to change; none may be left out. Every task must stand alone: use the real names you found, say exactly what the code must do (the rules and values from the plan), and change one place only. Fewer, larger steps are better than many tiny ones." + LINES_FROM_ONE)
+
+
+SPEC_SYSTEM = ("You help a much smaller model write one function. The current body is wrong and is not shown. From the signature, the tests and the task, work out by hand what the tests require: "
+               "go through each assertion with its numbers, and find the formula or loop that gives exactly those results. Then reply with ONLY that algorithm as numbered plain-English steps "
+               "(formulas, loops, the order of updates, the exact return values and message texts the tests check). No Python code, no commentary.")
+
+
+ADVISE_SYSTEM = ("A much smaller model wrote a function and its tests fail. Read the failing assertions and work through their numbers by hand. "
+                 "Reply with ONLY two to five numbered plain-English steps: what its code gets wrong, and exactly what the code must do instead (formulas, loops, order of updates). No Python code, no commentary.")
 
 
 def suggested_grep(content):
@@ -345,15 +372,15 @@ def strip_echo(answer):
     return re.sub(r"\AAnswer:\s*", "", answer).strip()
 
 
-async def ask(model, session, prompt, lock, path, buffer, emit, think=False, force=None, ctx=None, memo="", tools=None, scope="file", max_steps=4, plan=False):
+async def ask(model, session, prompt, lock, path, buffer, emit, think=False, force=None, ctx=None, memo="", tools=None, scope="file", max_steps=4, write=""):
     """Ask mode: answer a question about the selected lines. Nothing is proposed. Returns the answer text.
     With `tools` (grep, read_range) the model may search first; scope "file" pins every call to this file.
-    plan=True: Plan mode, the answer is a markdown plan (its own instructions, and no 300-token cap on search steps, where a plan may already come)."""
+    write: a system prompt for a long written answer (a plan, a step list): it replaces the Q&A instructions, and search steps are not cut at 300 tokens, where the answer may already come."""
     code = "\n".join(await _lines(session, path, lock, buffer))
     fence = fence_for(code) if not str(path).endswith(".py") else "```"
     ctx = "" if tools else ctx  # a model that can search should not be handed an index to answer from memory
-    messages = [{"role": "system", "content": ("" if think else "/no_think ") + (PLAN_SYSTEM if plan else ASK_SYSTEM + (GREP_NOTE if tools else "")) + (" First think briefly, then answer." if think else "")},
-                {"role": "user", "content": f"File {path}, selected lines {lock.start}-{lock.end}:\n{fence}\n{code}\n{fence}\n{context(buffer, lock) if ctx is None else ctx}{memo}Question: {prompt}" + ("\nCall grep now." if tools else "")}]
+    messages = [{"role": "system", "content": ("" if think else "/no_think ") + (write or ASK_SYSTEM + (GREP_NOTE if tools else "")) + (" First think briefly, then answer." if think else "")},
+                {"role": "user", "content": f"File {path}, selected lines {lock.start}-{lock.end}:\n{fence}\n{code}\n{fence}\n{context(buffer, lock) if ctx is None else ctx}{memo}{'Request' if write else 'Question'}: {prompt}" + ("\nCall grep now." if tools else "")}]
 
     async def on_delta(sub, text):
         await emit(text, "stream", sub=sub)
@@ -364,8 +391,8 @@ async def ask(model, session, prompt, lock, path, buffer, emit, think=False, for
         force and force.clear()
         last = step == max_steps - 1
         if tools and last:  # no tools on the last call: say so, or the model repeats "call grep again"
-            messages.append({"role": "user", "content": "No more searching. Write the plan now from the results above." if plan else "No more searching. Answer now in two or three sentences from the results above, or say it was not found."})
-        cap, model.max_tokens = getattr(model, "max_tokens", None), (300 if tools and not last and not think and not plan else getattr(model, "max_tokens", None)) 
+            messages.append({"role": "user", "content": "No more searching. Write your answer now from the results above." if write else "No more searching. Answer now in two or three sentences from the results above, or say it was not found."})
+        cap, model.max_tokens = getattr(model, "max_tokens", None), (300 if tools and not last and not think and not write else getattr(model, "max_tokens", None)) 
         try:
             msg = await model.chat(messages, [] if last or not tools else tools, think=think, on_delta=on_delta)
         finally:

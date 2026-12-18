@@ -655,7 +655,7 @@ async def test_plan_mode_greps_writes_a_plan_file_and_never_proposes(tmp_path):
     assert m["file"] == ".codeling/plans/plan-1.md" and (root / m["file"]).read_text() == m["text"]
     assert (root / ".codeling/.gitignore").read_text() == "*\n"  # plans never get committed
     assert sorted(model.offered[0]) == ["grep", "read_range", "search_symbols"] and model.caps == [None, None]  # search steps are not cut at 300 tokens
-    assert "smaller model will carry out your plan" in model.last[0]["content"]
+    assert "smaller model will carry it out one place at a time" in model.last[0]["content"]
     assert (root / "contacts.py").read_text() == before and "Plan for contacts.py" in d.notes[-1]
     srv.close()
 
@@ -736,9 +736,124 @@ def test_grep_feedback_says_when_the_result_was_cut_off():
 async def test_a_grep_result_cut_at_the_cap_is_followed_to_the_end_in_code(tmp_path):
     model = Script(call("grep", pattern="def"), {"content": "ok"})
     root, d, srv, ws = await session(tmp_path, model)
-    (root / "big.py").write_text("".join(f"def f{i:03d}_{'x' * 60}(): pass\n" for i in range(60)))  # about 4000 characters of hits
+    for i in range(60):  # about 4000 characters of hits, one per file (a single file's hits are capped)
+        (root / f"big{i:02d}.py").write_text(f"def f{i:03d}_{'x' * 60}(): pass\n")
     await ws.send(json.dumps(PROMPT | dict(edit="grep_codebase", prompt="q")))
     await until(ws, "answer", "error")
     fed = model.last[-1]["content"]
     assert "f059_" in fed and "CUT OFF" not in fed
+    srv.close()
+
+
+async def test_locate_feeds_the_problems_back_once_then_returns_the_steps(tmp_path):
+    bad = '```json\n[{"file": "contacts.py", "edit": "replace", "symbol": "nope", "task": "x"}]\n```'
+    good = '```json\n[{"file": "contacts.py", "edit": "replace", "symbol": "save_contact", "task": "validate"}, {"file": "v.py", "edit": "create", "task": "helper"}]\n```'
+    model = Capped({"content": bad}, {"content": good})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="locate", prompt="## Goal\nValidate.")))
+    m, seen = await until(ws, "steps", "error")
+    assert m["type"] == "steps" and [s["file"] for s in m["steps"]] == ["contacts.py", "v.py"]
+    assert any("steps were refused" in e.get("text", "") and "'nope' not found" in e["text"] for e in seen)
+    assert "Problems: step 1" in model.last[1]["content"] and "Request: ## Goal" in model.last[1]["content"]  # the retry sees why, and the plan is a request
+    assert "ONLY a ```json block" in model.last[0]["content"] and model.caps == [None, None]
+    srv.close()
+
+
+async def test_locate_gives_up_after_two_unusable_replies(tmp_path):
+    model = Capped({"content": "I would change save_contact."}, {"content": '[{"file": "x.py", "edit": "insert", "task": "t"}]'})
+    root, d, srv, ws = await session(tmp_path, model)
+    await ws.send(json.dumps(PROMPT | dict(edit="locate", prompt="plan")))
+    m, _ = await until(ws, "steps", "error")
+    assert m["type"] == "error" and "x.py does not exist" in m["text"] and len(model.caps) == 2
+    srv.close()
+
+
+async def test_shell_runs_in_the_project_and_the_models_next_prompt_carries_its_output(tmp_path):
+    root, d, srv, ws = await session(tmp_path, Fixed("edit_range", {"new_text": "x\n"}))
+    await ws.send(json.dumps(dict(type="shell", ref="r1", cmd="echo seen-by-model; ls contacts.py; exit 3")))
+    m, _ = await until(ws, "shell", "error")
+    assert m["code"] == 3 and "seen-by-model" in m["text"] and "contacts.py" in m["text"]  # ran in the project folder
+    assert "seen-by-model" in d.memo() and "exit 3" in d.memo()
+    srv.close()
+
+
+async def test_a_step_that_names_tests_gets_the_failure_back_and_the_project_is_untouched(tmp_path):
+    model = Replies("```python\ndef load_contacts():\n    return []\n```", "```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_gives_x():\n    assert load_contacts() == ['x']\n")
+    await ws.send(json.dumps(BLOCK | dict(tests="test_load_gives_x")))
+    m, seen = await until(ws, "proposal", "no_proposal", "error")
+    assert "['x']" in m["new_text"] and "NOT VERIFIED" not in m.get("summary", "")
+    assert any("the tests fail on that edit" in str(x.get("text", "")) and "assert [] == ['x']" in str(x.get("text", "")) for x in seen)
+    assert "tests fail with your edit" in model.messages_seen[1][-1]["content"] and "return ['x']" not in (root / "contacts.py").read_text()
+    srv.close()
+
+
+async def test_the_executor_reads_the_source_of_the_tests_a_step_names(tmp_path):
+    model = Replies("```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_gives_x():\n    assert load_contacts() == ['x']\n\n\ndef test_other():\n    assert 0\n")
+    await ws.send(json.dumps(BLOCK | dict(tests="test_load_gives_x")))
+    await until(ws, "proposal", "error")
+    seen = model.messages_seen[0][-1]["content"]
+    assert "These tests must pass" in seen and "assert load_contacts() == ['x']" in seen and "assert 0" not in seen  # only the named test's body
+    srv.close()
+
+
+async def test_test_names_in_the_task_text_gate_the_step_too(tmp_path):
+    model = Replies("```python\ndef load_contacts():\n    return []\n```", "```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_gives_x():\n    assert load_contacts() == ['x']\n")
+    await ws.send(json.dumps(BLOCK | dict(prompt="make test_load_gives_x pass")))
+    m, _ = await until(ws, "proposal", "error")
+    assert "['x']" in m["new_text"] and len(model.messages_seen) == 2
+    srv.close()
+
+
+async def test_the_planner_writes_the_algorithm_for_a_different_executor_from_the_function_and_the_tests(tmp_path):
+    planner, executor = Replies("1. return a list holding the string x"), Replies("```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, planner)
+    d.local = executor
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_gives_x():\n    assert load_contacts() == ['x']\n")
+    await ws.send(json.dumps(BLOCK | dict(executor="local", tests="test_load_gives_x")))
+    m, _ = await until(ws, "proposal", "error")
+    assert "['x']" in m["new_text"]
+    assert "def load_contacts" in planner.messages_seen[0][-1]["content"] and "assert load_contacts()" in planner.messages_seen[0][-1]["content"]
+    assert "Follow this algorithm:\n1. return a list holding the string x" in executor.messages_seen[0][-1]["content"]
+    srv.close()
+
+
+async def test_when_the_executors_edit_fails_the_planner_advises_and_the_executor_gets_the_advice(tmp_path):
+    planner = Replies("1. spec", "1. the list must hold the string x")
+    executor = Replies("```python\ndef load_contacts():\n    return []\n```", "```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, planner)
+    d.local = executor
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_gives_x():\n    assert load_contacts() == ['x']\n")
+    await ws.send(json.dumps(BLOCK | dict(executor="local", tests="test_load_gives_x")))
+    m, _ = await until(ws, "proposal", "error")
+    assert "['x']" in m["new_text"] and "return []" in planner.messages_seen[1][-1]["content"] and "assert [] == ['x']" in planner.messages_seen[1][-1]["content"]
+    assert "The planner says:\n1. the list must hold the string x" in executor.messages_seen[1][-1]["content"]
+    srv.close()
+
+
+async def test_the_executor_of_a_step_gets_the_approved_plan_with_its_task(tmp_path):
+    planner, executor = Replies("```json\n[{\"file\": \"contacts.py\", \"edit\": \"replace\", \"symbol\": \"load_contacts\", \"task\": \"t\"}]\n```"), Replies("```python\ndef load_contacts():\n    return []\n```")
+    root, d, srv, ws = await session(tmp_path, planner)
+    d.local = executor
+    await ws.send(json.dumps(PROMPT | dict(edit="locate", prompt="## Where\n- `contacts.py`: `load_contacts`\nUSE-THIS-ALGORITHM")))
+    await until(ws, "steps", "error")
+    await ws.send(json.dumps(BLOCK | dict(executor="local")))
+    await until(ws, "proposal", "error")
+    assert "USE-THIS-ALGORITHM" in executor.messages_seen[0][-1]["content"]
+    srv.close()
+
+
+async def test_a_step_on_a_function_runs_its_test_function_tests_even_when_none_are_named(tmp_path):
+    model = Replies("```python\ndef load_contacts():\n    return []\n```", "```python\ndef load_contacts():\n    return ['x']\n```")
+    root, d, srv, ws = await session(tmp_path, model)
+    (root / "test_contacts.py").write_text("from contacts import load_contacts\n\n\ndef test_load_contacts_gives_x():\n    assert load_contacts() == ['x']\n")
+    await ws.send(json.dumps(BLOCK | dict(executor="local")))
+    d.local = model
+    m, _ = await until(ws, "proposal", "error")
+    assert "['x']" in m["new_text"] and len(model.messages_seen) == 2
     srv.close()
