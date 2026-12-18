@@ -169,7 +169,9 @@ class EditorPane(Vertical):
         self.ed = Editor(text.splitlines(), window, register)
         self.lock = None  # (lo, hi) rows highlighted for the model, shown in teal
         self.live = self.busy_since = self.pending = None
-        self.batch = None  # batch mode (main pane only): None = off, else the queued selections [{file, edit, lines (lo, hi) 0-based, first, task}]
+        self.batch = None  # batch mode (main pane only): None = off, else the queued selections [{file, edit, lines (lo, hi) 0-based, first, extra}]
+        self.batch_ready = False  # the queue is approved and waits for the one prompt typed in the prompt box
+        self.batch_plan = None  # the approved plan text when the selections are for a plan ("Select manually")
         self.job = self.job_cfg = None  # an agentic run (main pane only): the steps and where we are; job_cfg: (executor, key) chosen with the plan
         self.last_output = ""  # the model's latest answer, or its streamed text after an edit; F10 copies it
         self.disk_hash = ""
@@ -227,7 +229,7 @@ class EditorPane(Vertical):
         mode = "INSERT" if ed.mode == "insert" else "NORMAL"
         self.query_one("#vstatus", Static).update(Text(
             f"-- {mode} --  {ed.row + 1}:{ed.col + 1}  lines {ed.lo + 1}-{ed.hi + 1}  {'[modified]' if ed.modified else ''}  "
-            f"model: {self.mode.upper()} / {self.edit.upper()}" + (f"  BATCH: {len(self.batch)} queued" if self.batch is not None else ""), style="dim"))
+            f"model: {self.mode.upper()} / {self.edit.upper()}" + (f"  BATCH: {len(self.batch)} queued" + ("; type the prompt and press Enter" if self.batch_ready else "") if self.batch is not None else ""), style="dim"))
         if self.main:
             self.app.sub_title = f"{self.path or '-'}"
 
@@ -377,6 +379,11 @@ class EditorPane(Vertical):
             e.input.value = ""
             self.log_line(Text.assemble(("$ ", "bold"), value[1:].strip()))
             return await self.app.send(type="shell", ref=self.ref, cmd=value[1:].strip())
+        if self.batch_ready and value:  # the one prompt for every queued selection
+            if self.run_batch(value):
+                e.input.remember(value)
+                e.input.value = ""
+            return
         if not self.path or not value:
             return
         if self.edit.startswith("plan") and self.ed.modified:
@@ -396,8 +403,13 @@ class EditorPane(Vertical):
 
     def run_plan(self, res, lock, executor, file):
         """The plan popup closed. Approved: the planner turns the plan (tweaks included) into steps, then the executor does them one at a time (see receive "steps")."""
-        if not res or res[0] != "approve":
+        if not res or res[0] not in ("approve", "manual"):
             return self.log_line(Text("denied", style="yellow"))
+        if res[0] == "manual":  # the user picks the places: batch mode, with the plan as the context of every step
+            if self.ed.modified:
+                return self.log_line(Text("Save first (Ctrl+S): a batch's edits open and save files.", style="yellow"))
+            asyncio.create_task(self.app.send(type="plan.save", path=file, text=res[1]))
+            return self.start_batch(plan=res[1])
         cloud = executor != "local"
         asyncio.create_task(self.app.ensure_executor())
         if cloud and not (key := load_key()):
@@ -408,60 +420,74 @@ class EditorPane(Vertical):
         asyncio.create_task(self.send_prompt(res[1], *lock, "locate"))
 
     # --- batch mode: the user's own highlights replace the planner ---
-    def toggle_batch(self):
+    def start_batch(self, plan=None):
         if not self.main or self.job:
             return self.log_line(Text("Batch mode is for the main editor, and not during a run.", style="yellow"))
+        if self.ed.modified:
+            return self.log_line(Text("Save first (Ctrl+S): a batch's edits open and save files.", style="yellow"))
+        self.batch, self.batch_ready, self.batch_plan = [], False, plan
+        self.query_one("#executor").display = True
+        self.log_line(Text("batch mode: highlight lines (shift+down, or V), press Enter to queue them as replace / insert after / delete; F4 when done, then type the one prompt for all of them.", style="cyan"))
+        self.redraw()
+
+    def end_batch(self, why):
+        self.batch, self.batch_ready, self.batch_plan = None, False, None
+        self.query_one("#executor").display = self.edit.startswith("plan")
+        self.log_line(Text(why, style="dim"))
+        self.query_one("#prompt").focus()
+        self.redraw()
+
+    def toggle_batch(self):
         if self.batch is None:
-            if self.ed.modified:
-                return self.log_line(Text("Save first (Ctrl+S): a batch's edits open and save files.", style="yellow"))
-            self.batch = []
-            self.query_one("#executor").display = True
-            self.log_line(Text("batch mode: highlight lines (shift+down, or V), press Enter to queue them as replace / insert / delete; F4 again to run the queue.", style="cyan"))
+            self.start_batch()
         elif not self.batch:
-            self.batch = None
-            self.query_one("#executor").display = self.edit.startswith("plan")
-            self.log_line(Text("batch mode off", style="dim"))
+            self.end_batch("batch mode off")
         else:
             self.app.push_screen(BatchRunScreen(len(self.batch)), self.batch_done)
-        self.redraw()
 
     def queue(self, res, file, lo, hi):
         if not res or self.batch is None:
             return
-        edit, task = res
+        edit, extra = res
         clash = next((q for q in self.batch if q["file"] == file and q["lines"][0] <= hi and lo <= q["lines"][1]), None)
         if clash:
             return self.log_line(Text(f"not queued: lines {lo + 1}-{hi + 1} overlap a queued edit (lines {clash['lines'][0] + 1}-{clash['lines'][1] + 1})", style="yellow"))
-        self.batch.append(dict(file=file, edit=edit, lines=(lo, hi), first=self.ed.lines[lo], task=task or "Delete these lines."))
-        self.log_line(Text(f"queued {len(self.batch)}: {edit} {file} lines {lo + 1}-{hi + 1}" + (f": {task}" if task else ""), style="cyan"))
+        self.batch.append(dict(file=file, edit=edit, lines=(lo, hi), first=self.ed.lines[lo], extra=extra))
+        self.log_line(Text(f"queued {len(self.batch)}: {edit} {file} lines {lo + 1}-{hi + 1}" + (f": {extra}" if extra else ""), style="cyan"))
         self.redraw()
 
     def batch_done(self, what):
         if what == "discard":
-            self.batch = None
-            self.query_one("#executor").display = self.edit.startswith("plan")
-            self.log_line(Text("batch discarded", style="yellow"))
+            self.end_batch("batch discarded")
+        elif what == "run":  # approved: now the one prompt
+            self.batch_ready = True
+            box = self.query_one("#prompt", Input)
+            if self.batch_plan:
+                box.value = "Carry out the approved plan for this selection."
+            box.focus()
             self.redraw()
-        elif what == "run":
-            self.run_batch()
 
-    def run_batch(self):
-        """Each file's edits run from the bottom up, so an edit never moves the lines of one still waiting. Then the plan-mode run takes over."""
+    def run_batch(self, prompt):
+        """The one prompt goes to every queued selection, plus its extra instructions. Each file's edits run from the bottom up, so an edit never moves the lines of one still waiting. Then the plan-mode run takes over. True when it started."""
         if self.ed.modified:
-            return self.log_line(Text("Save first (Ctrl+S): a batch's edits open and save files.", style="yellow"))
+            return self.log_line(Text("Save first (Ctrl+S): a batch's edits open and save files.", style="yellow")) and False
         executor = self.app.settings["executor"]
         cloud = executor != "local"
         if cloud and not (key := load_key()):
-            return self.log_line(Text("The executor is a Claude model: set an Anthropic API key in settings (F7) first.", style="red"))
+            return self.log_line(Text("The executor is a Claude model: set an Anthropic API key in settings (F7) first.", style="red")) and False
         asyncio.create_task(self.app.ensure_executor())
         files = list(dict.fromkeys(q["file"] for q in self.batch))
         order = sorted(self.batch, key=lambda q: (files.index(q["file"]), -q["lines"][0]))
-        run = [dict(file=q["file"], edit=q["edit"], lines=(q["lines"][0] + 1, q["lines"][1] + 1), first=q["first"], task=q["task"]) for q in order]
-        self.batch = None
+        task = lambda q: "Delete these lines." if q["edit"] == "delete" else prompt + (f"\nExtra instructions for this selection: {q['extra']}" if q["extra"] else "")
+        run = [dict(file=q["file"], edit=q["edit"], lines=(q["lines"][0] + 1, q["lines"][1] + 1), first=q["first"], task=task(q)) for q in order]
+        plan = bool(self.batch_plan)
+        self.batch, self.batch_ready, self.batch_plan = None, False, None
         self.query_one("#executor").display = self.edit.startswith("plan")
+        self.log_line(Text.assemble(("you", "bold"), f" (batch): {prompt}"))
         self.log_line(Text(f"running {len(run)} queued edits, bottom of each file first, with {EXECUTOR_NAMES[executor]}", style="dim"))
-        self.job = dict(steps=run, i=0, wait=None, opened=None, executor=executor, key=key if cloud else None)
+        self.job = dict(steps=run, i=0, wait=None, opened=None, executor=executor, key=key if cloud else None, plan=plan)
         asyncio.create_task(self.next_step())
+        return True
 
     # --- an agentic run: the steps of an approved plan, one proposal at a time ---
     def close_opened(self):  # the blank lines opened for an insert that was not applied go away again
@@ -529,7 +555,7 @@ class EditorPane(Vertical):
         executor, key = r["executor"], r["key"]
         self.log_line(Text.assemble(("step ", "bold"), f"{r['i'] + 1}/{len(r['steps'])} ({kind} {s['file']}): {s['task']}"))
         await self.send_prompt(s["task"], lo, hi, mode, mode="strict", executor=executor, tests=str(s.get("tests") or (f"test_{s['symbol'].split('.')[-1]}" if s.get("symbol") else "")),  # no tests named: the usual test_<function> ones
-                                **({"key": key} if key else {}))
+                                **({"key": key} if key else {}), **({"use_plan": True} if r.get("plan") else {}))
 
     async def save(self):
         await self.app.send(type="file.save", ref=self.ref, path=self.path, text=self.ed.text(), disk_hash=self.disk_hash, source="user", summary="edit")
@@ -564,7 +590,7 @@ class EditorPane(Vertical):
             executor, key = self.job_cfg
             for n, s in enumerate(m["steps"], 1):
                 self.log_line(Text(f"{n}. {s['edit']} {s['file']} {s.get('symbol') or s.get('line') or ''}: {s['task']}", style="dim"))
-            self.job = dict(steps=m["steps"], i=0, wait=None, opened=None, executor=executor, key=key)
+            self.job = dict(steps=m["steps"], i=0, wait=None, opened=None, executor=executor, key=key, plan=True)
             await self.next_step()
         elif t == "audit":
             for r in m["rows"]:
@@ -612,7 +638,8 @@ class EditorPane(Vertical):
 class ProposalScreen(ModalScreen):
     """A proposed edit. Tweak opens an editor on the proposed text; what you do there becomes the new proposal. Tweaks nest."""
 
-    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak"), ("s", "stop", "stop the run")]
+    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak"), ("s", "stop", "stop the run"), ("m", "manual", "select manually")]
+    manual = False  # a plan popup offers "Select manually"
 
     def __init__(self, p, before, path, mode, edit, label=None):
         super().__init__()
@@ -643,6 +670,8 @@ class ProposalScreen(ModalScreen):
                 yield Button("Deny (Esc)" if not self.label else "Deny: skip step (Esc)", id="deny", variant="error")
                 if self.label:
                     yield Button("Stop run (S)", id="stoprun")
+                if self.manual:
+                    yield Button("Select manually (M)", id="manual", variant="primary")
 
     def on_mount(self):
         for b in self.query(Button):
@@ -661,6 +690,10 @@ class ProposalScreen(ModalScreen):
 
     def action_deny(self):
         self.dismiss(("deny", None, None))
+
+    def action_manual(self):  # only on a plan: pick the places by hand (batch mode) instead of letting the planner find them
+        if self.manual:
+            self.dismiss(("manual", self.after, self.win))
 
     def action_stop(self):  # only in an agentic run: end it here, the rest of the steps are not done
         if self.label:
@@ -683,7 +716,7 @@ class ProposalScreen(ModalScreen):
         self.query_one("#approve", Button).disabled = bool(err)
 
     def on_button_pressed(self, e):
-        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny, "stoprun": self.action_stop}[e.button.id]()
+        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny, "stoprun": self.action_stop, "manual": self.action_manual}[e.button.id]()
 
     def back_from_tweak(self, res):
         if res:
@@ -693,7 +726,7 @@ class ProposalScreen(ModalScreen):
 
 
 class BatchScreen(ModalScreen):
-    """Batch mode: what the highlighted lines mean. R replace and I insert after ask for the task; D delete queues at once; Esc cancels. Dismisses with (edit, task) or None."""
+    """Batch mode: what the highlighted lines mean. R replace and I insert after ask for optional extra instructions; D delete queues at once; Esc cancels. Dismisses with (edit, extra) or None."""
     BINDINGS = [("escape", "cancel", "cancel"), ("r", "kind('replace')", "replace"), ("i", "kind('insert')", "insert after"), ("d", "kind('delete')", "delete")]
 
     def __init__(self, path, lo, hi, first):
@@ -706,7 +739,7 @@ class BatchScreen(ModalScreen):
             yield Static(Text(f"Queue {self.where}", style="bold"))
             yield Static(Text(self.first[:70], style="dim"))
             yield Static(Text("R  replace these lines     I  insert new code after them     D  delete them     Esc  cancel"))
-            yield Input(id="task", placeholder="what should the model write?")
+            yield Input(id="task", placeholder="(optional) extra instructions for this selection")
 
     def on_mount(self):
         self.query_one(Input).display = self.query_one(Input).disabled = True  # not focusable, so the letter keys reach the bindings until R or I is pressed
@@ -723,15 +756,14 @@ class BatchScreen(ModalScreen):
 
     def on_input_submitted(self, e):
         e.stop()
-        if e.value.strip():
-            self.dismiss((self.kind, e.value.strip()))
+        self.dismiss((self.kind, e.value.strip()))
 
     def action_cancel(self):
         self.dismiss(None)
 
 
 class BatchRunScreen(ModalScreen):
-    """F4 with a queue: run it, throw it away, or keep queueing. Dismisses with "run", "discard" or None."""
+    """F4 with a queue: approve it (the prompt box takes the one prompt), throw it away, or keep queueing. Dismisses with "run", "discard" or None."""
     BINDINGS = [("enter", "run", "run"), ("d", "discard", "discard"), ("escape", "keep", "keep queueing")]
 
     def __init__(self, n):
@@ -741,7 +773,7 @@ class BatchRunScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
             yield Static(Text(f"{self.n} queued edit(s)", style="bold"))
-            yield Static(Text("Enter  run them     D  discard the queue     Esc  keep queueing"))
+            yield Static(Text("Enter  approve, then type the one prompt for all of them     D  discard the queue     Esc  keep queueing"))
 
     def action_run(self):
         self.dismiss("run")
@@ -754,10 +786,11 @@ class BatchRunScreen(ModalScreen):
 
 
 class PlanScreen(ProposalScreen):
-    """A plan from Plan mode, rendered as markdown. Approve hands it to the executor model; Tweak edits the plan text by hand."""
+    """A plan from Plan mode, rendered as markdown. Approve hands it to the executor model; Tweak edits the plan text by hand; Select manually: you pick the places."""
+    manual = True
 
     def __init__(self, m, lock, executor):
-        summary = f"Plan ({m['file']}). Approve: the planner finds where each part goes, then {executor} does the steps one at a time."
+        summary = f"Plan ({m['file']}). Approve: the planner finds where each part goes, then {executor} does the steps one at a time. M: pick the places yourself (batch mode)."
         super().__init__({"start": 1, "end": 0, "new_text": m["text"], "summary": summary}, "", m["file"], "highlight", "replace")  # the real path: Tweak can prompt the model on it
 
     def refresh_view(self):

@@ -230,7 +230,7 @@ class Daemon:
                 await emit(f"algorithm from the planner:\n{spec}")
                 m = m | {"prompt": f"{m['prompt']}\nFollow this algorithm:\n{spec}"} if spec.strip() else m
             p = await run_agent(model, session, tools[m["mode"], kind], m["prompt"], lock, m["path"], buffer, emit,
-                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx, fmt=fmt, memo=self.mentions(m["prompt"]) + self.memo() + (f"The approved plan, of which this task is one step (the details of this step are in it):\n{self.plan[:3000]}\n\n" if self.plan and m.get("executor") else "") + (f"These tests must pass after your edit:\n```python\n{src}\n```\n\n" if src else ""), verify=verify if tests else None)
+                                think=m.get("think", False), edit=m.get("edit", "replace"), force=force, fail_limit=m.get("attempts", 2), ctx=ctx, fmt=fmt, memo=self.mentions(m["prompt"]) + self.memo() + (f"The approved plan, of which this task is one step (the details of this step are in it):\n{self.plan[:3000]}\n\n" if self.plan and m.get("use_plan") else "") + (f"These tests must pass after your edit:\n```python\n{src}\n```\n\n" if src else ""), verify=verify if tests else None)
             if p:
                 self.notes.append(f"Task for {m['path']} lines {lock.start}-{lock.end}: {m['prompt']}\nYou proposed:\n{p['new_text'][:600]}")
             await (send(type="proposal", ref=ref, **p) if p else send(type="no_proposal", ref=ref))
@@ -306,6 +306,7 @@ class Daemon:
             if Path(rel).parent.as_posix() != PLAN_DIR:
                 raise ValueError(f"not_allowed_path: {rel}")
             self.safe(rel).write_text(m["text"])
+            self.plan = m["text"]  # the approved plan: steps run with `use_plan` carry it to the executor
         elif t == "file.create":
             rel, p = self.new_name(m["path"])
             p.parent.mkdir(parents=True, exist_ok=True)

@@ -793,7 +793,7 @@ async def test_bang_runs_a_shell_command_and_logs_its_output(tmp_path):
         assert "exit 0" in " ".join(str(w.render()) for w in app.main.query("#log Static"))
 
 
-async def test_batch_mode_queues_the_users_highlights_and_runs_them_bottom_up(tmp_path):
+async def test_batch_mode_queues_selections_then_one_prompt_goes_to_each_bottom_up(tmp_path):
     from codeling.app import BatchScreen, BatchRunScreen
     agent = Agent()
     async with running(tmp_path, agent) as (app, pilot, root, d):
@@ -805,22 +805,20 @@ async def test_batch_mode_queues_the_users_highlights_and_runs_them_bottom_up(tm
         assert app.main.ed.sel() == (2, 3)
         await pilot.press("enter")
         assert isinstance(app.screen, BatchScreen)
-        await pilot.press("i", *"add a helper", "enter")  # the letters i and d are typed into the task, not taken as keys
-        assert app.main.batch[0]["edit"] == "insert" and app.main.batch[0]["task"] == "add a helper" and app.main.batch[0]["lines"] == (2, 3)
-        await pilot.press("down")
-        await pilot.press("enter")
+        assert app.screen.query_one(Input).placeholder == "(optional) extra instructions for this selection"
+        await pilot.press("i", *"name it helper", "enter")  # the letters i and d are typed into the extras, not taken as keys
+        assert app.main.batch[0]["edit"] == "insert" and app.main.batch[0]["extra"] == "name it helper" and app.main.batch[0]["lines"] == (2, 3)
+        await pilot.press("down", "enter", "escape")  # cancelled: nothing queued
+        assert len(app.main.batch) == 1
         for _ in range(11):
             await pilot.press("down")
-        await pilot.press("shift+down")
-        await pilot.press("enter")
-        await pilot.press("escape")  # cancel: nothing queued
-        assert len(app.main.batch) == 1
-        await pilot.press("enter")
-        await pilot.press("r", *"mark it validated", "enter")
-        assert len(app.main.batch) == 2 and app.main.batch[1]["edit"] == "replace"
+        await pilot.press("shift+down", "enter", "r", "enter")  # no extras: Enter on an empty box queues it
+        assert len(app.main.batch) == 2 and app.main.batch[1]["edit"] == "replace" and app.main.batch[1]["extra"] == ""
         await pilot.press("f4")
         assert isinstance(app.screen, BatchRunScreen)
-        await pilot.press("enter")  # run
+        await pilot.press("enter")  # approve: the prompt box takes over
+        assert app.focused.id == "prompt" and app.main.batch_ready and not app.main.job
+        await pilot.press(*"mark it validated", "enter")
         await wait(pilot, on_step(app, 1, 2))
         assert app.main.ed.sel()[0] > 3 and app.query_one("#editmode").value == "replace"  # the lower one goes first
         await pilot.press("enter")
@@ -829,20 +827,51 @@ async def test_batch_mode_queues_the_users_highlights_and_runs_them_bottom_up(tm
         await pilot.press("enter")
         await wait(pilot, lambda: not app.main.job)
         text = read(root)
-        assert "# validated" in text and "def helper" in text and agent.tasks[0] == "mark it validated" and agent.tasks[1] == "add a helper"
+        assert "# validated" in text and "def helper" in text
+        assert agent.tasks == ["mark it validated", "mark it validated\nExtra instructions for this selection: name it helper"]
 
 
-async def test_a_batch_step_whose_lines_moved_since_queueing_is_skipped(tmp_path):
+async def test_leaving_batch_mode_focuses_the_prompt_and_a_batch_step_whose_lines_moved_is_skipped(tmp_path):
     agent = Agent()
     async with running(tmp_path, agent) as (app, pilot, root, d):
         await open_file(app, pilot)
         app.main.query_one("#code").focus()
+        await pilot.press("f4", "f4")  # on, then off with nothing queued
+        assert app.main.batch is None and app.focused.id == "prompt"
+        app.main.query_one("#code").focus()
         await pilot.press("f4")
         await highlight_save_contact(app, pilot)
-        await pilot.press("enter", "r", *"mark it validated", "enter")
+        await pilot.press("enter", "r", "enter")
         app.main.ed.lines.insert(0, "# shifted")  # the file changed under the queue
         app.main.ed.mark_saved()
-        await pilot.press("f4", "enter")
+        await pilot.press("f4", "enter", *"mark it validated", "enter")
         await wait(pilot, lambda: not app.main.job)
         log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
         assert "the lines changed since they were queued" in log and agent.tasks == []
+
+
+async def test_select_manually_after_a_plan_enters_batch_mode_with_the_plan_as_context(tmp_path):
+    agent = Agent()
+    async with running(tmp_path, agent) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        app.main.query_one("#editmode").value = "plan_codebase"
+        await pilot.pause()
+        app.main.query_one("#code").focus()
+        await highlight_save_contact(app, pilot)
+        await prompt(app, pilot, "mark things validated")
+        await wait(pilot, lambda: isinstance(app.screen, PlanScreen))
+        assert [b.label for b in app.screen.query(Button)][-1] == "Select manually (M)"
+        await pilot.press("m")
+        await wait(pilot, lambda: app.main.batch == [])
+        assert d.plan.startswith("## Goal") and app.query_one("#executor").display  # the daemon holds the approved plan
+        app.main.query_one("#code").focus()
+        app.main.ed.set_cursor(15)  # the plan's own highlight is still there: pick save_contact again by hand
+        app.main.ed.set_cursor(16, extend=True)
+        await pilot.press("enter", "r", "enter", "f4", "enter")
+        assert app.focused.id == "prompt" and app.focused.value == "Carry out the approved plan for this selection."
+        await pilot.press("enter")
+        await wait(pilot, on_step(app, 1, 1))
+        assert app.main.job["plan"]
+        await pilot.press("enter")
+        await wait(pilot, lambda: not app.main.job)
+        assert "# validated" in read(root) and agent.tasks == ["Carry out the approved plan for this selection."]

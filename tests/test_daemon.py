@@ -842,9 +842,19 @@ async def test_the_executor_of_a_step_gets_the_approved_plan_with_its_task(tmp_p
     d.local = executor
     await ws.send(json.dumps(PROMPT | dict(edit="locate", prompt="## Where\n- `contacts.py`: `load_contacts`\nUSE-THIS-ALGORITHM")))
     await until(ws, "steps", "error")
-    await ws.send(json.dumps(BLOCK | dict(executor="local")))
+    await ws.send(json.dumps(BLOCK | dict(executor="local", use_plan=True)))
     await until(ws, "proposal", "error")
     assert "USE-THIS-ALGORITHM" in executor.messages_seen[0][-1]["content"]
+    executor.texts.append("```python\ndef load_contacts():\n    return []\n```")
+    await ws.send(json.dumps(BLOCK | dict(executor="local")))  # a step of a different job: no plan
+    await until(ws, "proposal", "error")
+    assert "USE-THIS-ALGORITHM" not in executor.messages_seen[1][-1]["content"]
+    (root / ".codeling/plans").mkdir(parents=True)
+    await ws.send(json.dumps(dict(type="plan.save", ref="r1", path=".codeling/plans/plan-1.md", text="SAVED-PLAN")))
+    executor.texts.append("```python\ndef load_contacts():\n    return []\n```")
+    await ws.send(json.dumps(BLOCK | dict(executor="local", use_plan=True)))
+    await until(ws, "proposal", "error")
+    assert "SAVED-PLAN" in executor.messages_seen[2][-1]["content"]  # plan.save keeps what was approved, tweaks included
     srv.close()
 
 
