@@ -810,7 +810,7 @@ class EditorScreen(ModalScreen):
         with Vertical(id="modal"):
             yield Static(Text("Tweak: edit the proposed lines by hand, or highlight lines and prompt the model. Only the proposed lines can change.", style="bold"))
             yield EditorPane(self.app.register, text, path, window, mode, edit)
-            with Horizontal():
+            with Horizontal(id="tweakbtns"):
                 yield Button("Use this", id="use", variant="success")
                 yield Button("Cancel tweak", id="cancel", variant="error")
 
@@ -1018,6 +1018,7 @@ class CodelingApp(App):
     #modal {width: 95%; height: 95%; background: $surface; border: thick $accent; padding: 1;}
     #body {height: 1fr;} #buttons {height: 3;} #stoprun {background: purple; color: white;}
     #diff, #head {height: auto;} #warn {height: auto; margin-bottom: 1;}
+    #modal > Static {height: auto;} #modal > EditorPane {height: 1fr;} #tweakbtns {height: 3;} #modal #log {height: auto; max-height: 8;}
     ModalScreen {align: center middle;}
     """
     BINDINGS = [("f2", "mode", "strict/highlight"), ("f3", "audit", "audit"), ("f5", "edit", "edit mode"), Binding("shift+tab", "edit", "edit mode", priority=True, show=False),
