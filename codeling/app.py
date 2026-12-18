@@ -159,6 +159,35 @@ class Code(Static, can_focus=True):
         self.release_mouse()
 
 
+class Splitter(Static):
+    """A drag handle: dragging resizes `target` (a widget id) along `axis`. `sign` -1: the target is after the handle, so dragging up/left grows it."""
+
+    def __init__(self, target, axis, sign, **k):
+        super().__init__("", **k)
+        self.target, self.axis, self.sign, self.grab = target, axis, sign, None
+        self.add_class(axis)
+
+    def on_mouse_down(self, e):
+        self.grab = (e.screen_x if self.axis == "x" else e.screen_y, self.target_widget().size)
+        self.capture_mouse()
+
+    def target_widget(self):
+        return next(iter(self.parent.query(self.target)))
+
+    def on_mouse_move(self, e):
+        if not self.grab:
+            return
+        start, size = self.grab[0], self.grab[1]
+        here = e.screen_x if self.axis == "x" else e.screen_y
+        base = size.width if self.axis == "x" else size.height
+        n = max(3, base + self.sign * (here - start))
+        setattr(self.target_widget().styles, "width" if self.axis == "x" else "height", n)
+
+    def on_mouse_up(self, e):
+        self.grab = None
+        self.release_mouse()
+
+
 class EditorPane(Vertical):
     """An editor, its log and its prompt. The main screen has one; every tweak sub-view is another, so tweaks nest."""
 
@@ -181,6 +210,7 @@ class EditorPane(Vertical):
         with VerticalScroll(id="codewrap"):
             yield Code(self, id="code")
         yield Static("", id="vstatus")
+        yield Splitter("#log", "y", -1, id="logsplit")
         yield VerticalScroll(id="log")
         with Horizontal(id="promptrow"):
             yield HistoryInput(placeholder="Tell the model what to change in the highlighted lines, Enter to send (Up/Down: history, Esc: back to editor)", id="prompt")
@@ -1010,7 +1040,7 @@ class CodelingApp(App):
     CSS = """
     #side {width: 24;} #filter {width: 100%;} #files {height: 1fr;} #filebtns {height: 1;} #filebtns Button {min-width: 5; margin-right: 1;} #main {width: 1fr;}
     #codewrap {height: 1fr;} #code {height: auto; text-wrap: nowrap; text-overflow: clip;}
-    #vstatus {height: 1;}
+    #vstatus {height: 1;} Splitter.y {height: 1; background: $panel;} Splitter.x {width: 1; background: $panel;} Splitter:hover {background: $accent;}
     #log {height: 10; border: round gray;} Collapsible {padding: 0; margin: 0;}
     #promptrow {height: 3;} #prompt {width: 1fr;} #editmode {width: 18;} #executor {width: 30;} #stop {width: 8;} #force {width: 16;}
     #settings {width: 80; height: auto; background: $surface; border: thick $accent; padding: 1;}
@@ -1056,6 +1086,7 @@ class CodelingApp(App):
                     yield Button("✎", id="renamefile", compact=True, tooltip="Rename the selected file")
                 yield Input(id="filter", placeholder="find file…", compact=True)
                 yield OptionList(id="files")
+            yield Splitter("#side", "x", 1, id="sidesplit")
             self.main = EditorPane(self.register, main=True, id="main")
             yield self.main
         yield Footer()
