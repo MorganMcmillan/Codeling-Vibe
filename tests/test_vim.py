@@ -47,6 +47,14 @@ def test_v_highlights_the_paragraph_and_V_the_whole_file():
     ed.key("escape"); ed.set_cursor(2); press(ed, "v"); assert ed.sel() == (1, 2)  # a paragraph stops at the window edge
 
 
+def test_v_on_a_highlight_grows_it_paragraph_by_paragraph():
+    ed = Editor(SRC); ed.set_cursor(1); press(ed, "v"); assert ed.sel() == (0, 2)
+    press(ed, "v"); assert ed.sel() == (0, 5)  # the blank line and the next paragraph
+    press(ed, "v"); assert ed.sel() == (0, 5)  # end of file: nothing more
+    ed = Editor(SRC); ed.key("shift+down"); press(ed, "v"); assert ed.sel() == (0, 2)  # finishes a partial paragraph
+    ed = Editor(SRC, window=(0, 4)); ed.set_cursor(1); press(ed, "v", "v"); assert ed.sel() == (0, 4)  # stops at the window edge
+
+
 def test_c_replaces_lines_and_enters_insert_keeping_indent():
     ed = Editor(SRC); ed.set_cursor(1); ed.key("shift+down")
     press(ed, "c")

@@ -211,13 +211,24 @@ class Editor:
             self._paragraph(-1)
         elif ch == "}":
             self._paragraph(1)
-        elif ch == "v":  # highlight the paragraph under the cursor (a run of blank or non-blank lines, like Vim's vip)
-            blank = not self._line().strip()
-            a = b = self.row
-            while a > self.lo and bool(self.lines[a - 1].strip()) != blank:
-                a -= 1
-            while b < self.hi and bool(self.lines[b + 1].strip()) != blank:
-                b += 1
+        elif ch == "v":  # highlight the paragraph under the cursor (a run of blank or non-blank lines, like Vim's vip); with a highlight, grow it
+            def run_end(r):  # last row of the run of blank or non-blank lines containing r
+                while r < self.hi and bool(self.lines[r + 1].strip()) == bool(self.lines[r].strip()):
+                    r += 1
+                return r
+
+            a = min(self.anchor, self.row)
+            b = max(self.anchor, self.row)
+            if a == b:  # nothing highlighted yet: start with the run under the cursor
+                while a > self.lo and bool(self.lines[a - 1].strip()) == bool(self.lines[a].strip()):
+                    a -= 1
+                b = run_end(b)
+            elif run_end(b) > b:  # a paragraph only partly covered: finish it
+                b = run_end(b)
+            elif b < self.hi:  # fully covered: add the next run, and the paragraph after a blank one
+                b = run_end(b + 1)
+                if not self.lines[b].strip() and b < self.hi:
+                    b = run_end(b + 1)
             self.anchor, self.row = a, b
             self._fix()
         elif ch == "V":  # highlight everything: the whole file, or the whole proposal inside a tweak view
