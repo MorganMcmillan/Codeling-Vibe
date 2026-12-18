@@ -649,7 +649,7 @@ async def test_plan_mode_greps_writes_a_plan_file_and_never_proposes(tmp_path):
     model = Capped(call("grep", pattern="def save_contact"), {"content": "## Goal\nValidate email.\n## Steps\n1. Check '@' in save_contact."})
     root, d, srv, ws = await session(tmp_path, model)
     before = (root / "contacts.py").read_text()
-    await ws.send(json.dumps(PROMPT | dict(edit="plan", prompt="validate the email")))
+    await ws.send(json.dumps(PROMPT | dict(edit="plan_codebase", prompt="validate the email")))
     m, _ = await until(ws, "plan", "answer", "proposal", "no_proposal", "error")
     assert m["type"] == "plan" and m["text"].startswith("## Goal")
     assert m["file"] == ".codeling/plans/plan-1.md" and (root / m["file"]).read_text() == m["text"]
@@ -857,3 +857,17 @@ async def test_a_step_on_a_function_runs_its_test_function_tests_even_when_none_
     m, _ = await until(ws, "proposal", "error")
     assert "['x']" in m["new_text"] and len(model.messages_seen) == 2
     srv.close()
+
+
+async def test_plan_file_pins_the_planners_grep_to_the_open_file_and_plan_codebase_does_not(tmp_path):
+    seen = {}
+    for edit in ("plan_file", "plan_codebase"):
+        model = Capped(call("grep", pattern="def save_contact"), {"content": "## Goal\nx\n"})
+        root, d, srv, ws = await session(tmp_path / edit, model)
+        (root / "other.py").write_text("def save_contact_elsewhere():\n    pass\n")
+        await ws.send(json.dumps(PROMPT | dict(edit=edit, prompt="validate")))
+        m, _ = await until(ws, "plan", "error")
+        assert m["type"] == "plan"
+        seen[edit] = json.dumps(model.last)
+        srv.close()
+    assert "other.py" not in seen["plan_file"] and "other.py" in seen["plan_codebase"]

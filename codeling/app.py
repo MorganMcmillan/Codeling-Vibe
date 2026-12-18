@@ -184,7 +184,7 @@ class EditorPane(Vertical):
             yield HistoryInput(placeholder="Tell the model what to change in the highlighted lines, Enter to send (Up/Down: history, Esc: back to editor)", id="prompt")
             yield Button("Force output", id="force", variant="warning")
             yield Button("Stop", id="stop", variant="error")
-            yield Select([("Edit: replace", "replace"), ("Edit: insert", "insert"), ("Edit: delete", "delete"), ("Ask (no edit)", "ask"), ("Grep: File", "grep_file"), ("Grep: Codebase", "grep_codebase"), ("Plan", "plan")],
+            yield Select([("Edit: replace", "replace"), ("Edit: insert", "insert"), ("Edit: delete", "delete"), ("Ask (no edit)", "ask"), ("Grep: File", "grep_file"), ("Grep: Codebase", "grep_codebase"), ("Plan: File", "plan_file"), ("Plan: Codebase", "plan_codebase")],
                          value=self.edit, allow_blank=False, id="editmode")
             yield Select(EXECUTORS, value=self.app.settings["executor"], allow_blank=False, id="executor")
 
@@ -193,7 +193,7 @@ class EditorPane(Vertical):
         for b in self.query(Button):
             b.can_focus = False  # keep keys on the editor and the prompt
         self.query_one("#stop").display = self.query_one("#force").display = False
-        self.query_one("#executor").display = self.edit == "plan"
+        self.query_one("#executor").display = self.edit.startswith("plan")
         self.redraw()
         if not self.main:
             self.query_one(Code).focus()
@@ -293,15 +293,15 @@ class EditorPane(Vertical):
         self.redraw()
 
     def cycle_edit(self):  # like Vim modes: restrict which kind of edit the model may make; ask means no edit at all
-        self.query_one("#editmode", Select).value = {"replace": "insert", "insert": "delete", "delete": "ask", "ask": "grep_file", "grep_file": "grep_codebase", "grep_codebase": "plan", "plan": "replace"}[self.edit]
+        self.query_one("#editmode", Select).value = {"replace": "insert", "insert": "delete", "delete": "ask", "ask": "grep_file", "grep_file": "grep_codebase", "grep_codebase": "plan_file", "plan_file": "plan_codebase", "plan_codebase": "replace"}[self.edit]
 
     def on_select_changed(self, e):
         if e.select.id == "editmode":
             self.edit = e.value
-            self.query_one("#executor").display = self.edit == "plan" or self.batch is not None
+            self.query_one("#executor").display = self.edit.startswith("plan") or self.batch is not None
             self.redraw()
             e.stop()
-            if self.edit == "plan":
+            if self.edit.startswith("plan"):
                 asyncio.create_task(self.app.ensure_executor())
         elif e.select.id == "executor":
             self.app.settings["executor"] = e.value
@@ -379,7 +379,7 @@ class EditorPane(Vertical):
             return await self.app.send(type="shell", ref=self.ref, cmd=value[1:].strip())
         if not self.path or not value:
             return
-        if self.edit == "plan" and self.ed.modified:
+        if self.edit.startswith("plan") and self.ed.modified:
             return self.log_line(Text("Save first (Ctrl+S): the plan's steps open and save files.", style="yellow"))
         lo, hi = self.ed.sel()
         e.input.remember(value)
@@ -419,7 +419,7 @@ class EditorPane(Vertical):
             self.log_line(Text("batch mode: highlight lines (shift+down, or V), press Enter to queue them as replace / insert / delete; F4 again to run the queue.", style="cyan"))
         elif not self.batch:
             self.batch = None
-            self.query_one("#executor").display = self.edit == "plan"
+            self.query_one("#executor").display = self.edit.startswith("plan")
             self.log_line(Text("batch mode off", style="dim"))
         else:
             self.app.push_screen(BatchRunScreen(len(self.batch)), self.batch_done)
@@ -439,7 +439,7 @@ class EditorPane(Vertical):
     def batch_done(self, what):
         if what == "discard":
             self.batch = None
-            self.query_one("#executor").display = self.edit == "plan"
+            self.query_one("#executor").display = self.edit.startswith("plan")
             self.log_line(Text("batch discarded", style="yellow"))
             self.redraw()
         elif what == "run":
@@ -458,7 +458,7 @@ class EditorPane(Vertical):
         order = sorted(self.batch, key=lambda q: (files.index(q["file"]), -q["lines"][0]))
         run = [dict(file=q["file"], edit=q["edit"], lines=(q["lines"][0] + 1, q["lines"][1] + 1), first=q["first"], task=q["task"]) for q in order]
         self.batch = None
-        self.query_one("#executor").display = self.edit == "plan"
+        self.query_one("#executor").display = self.edit.startswith("plan")
         self.log_line(Text(f"running {len(run)} queued edits, bottom of each file first, with {EXECUTOR_NAMES[executor]}", style="dim"))
         self.job = dict(steps=run, i=0, wait=None, opened=None, executor=executor, key=key if cloud else None)
         asyncio.create_task(self.next_step())

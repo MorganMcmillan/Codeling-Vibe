@@ -295,7 +295,7 @@ async def test_edit_mode_button_and_history(tmp_path):
         await pilot.press("f5")  # insert -> delete (works from the prompt too)
         await prompt_typed(app, pilot, "second")
         await wait(pilot, lambda: rec.tools == {"delete_lines"})
-        await pilot.press("f5", "f5", "f5", "f5", "f5")  # delete -> ask -> grep file -> grep codebase -> plan -> replace
+        await pilot.press("f5", "f5", "f5", "f5", "f5", "f5")  # delete -> ask -> grep file -> grep codebase -> plan file -> plan codebase -> replace
         p = app.query_one("#prompt")
         await pilot.press(*"draft")
         await pilot.press("up")
@@ -563,7 +563,7 @@ async def test_ask_mode_answers_in_the_log_and_never_proposes(tmp_path):
         assert label() == "replace"
         await pilot.press("shift+tab")
         assert label() == "insert"
-        for want in ("delete", "ask", "grep_file", "grep_codebase", "plan", "replace", "insert", "delete", "ask"):
+        for want in ("delete", "ask", "grep_file", "grep_codebase", "plan_file", "plan_codebase", "replace", "insert", "delete", "ask"):
             await pilot.press("f5")
             assert label() == want
         assert app.main.edit == "ask"
@@ -672,7 +672,7 @@ class Agent:
 async def plan_and_approve(app, pilot, agent):
     await open_file(app, pilot)
     assert not app.main.query_one("#executor").display  # only shown in plan mode
-    app.main.query_one("#editmode").value = "plan"
+    app.main.query_one("#editmode").value = "plan_codebase"
     await pilot.pause()
     assert app.main.query_one("#executor").display
     app.main.query_one("#code").focus()
@@ -727,7 +727,7 @@ async def test_an_anchor_that_does_not_resolve_when_its_step_runs_is_skipped_and
     agent = Agent([{"file": "notes.py", "edit": "create", "task": "S1 make it"}, {"file": "notes.py", "edit": "replace", "symbol": "foo", "task": "S2 change foo"}])
     async with running(tmp_path, agent) as (app, pilot, root, d):
         await open_file(app, pilot)
-        app.main.query_one("#editmode").value = "plan"
+        app.main.query_one("#editmode").value = "plan_codebase"
         app.main.ed.lines.insert(0, "# unsaved")
         app.main.ed.hi += 1
         await prompt(app, pilot, "plan it")

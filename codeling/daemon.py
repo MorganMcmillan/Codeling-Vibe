@@ -181,9 +181,9 @@ class Daemon:
                                    tools=(grep_tools or {}).get(m["edit"]), scope=m["edit"].removeprefix("grep_"))
                 self.notes.append(f"Question about {m['path']} lines {lock.start}-{lock.end}: {m['prompt']}\nYour answer: {answer[:600]}")
                 return await send(type="answer", ref=ref, text=answer or "(the model gave no answer)")
-            if m.get("edit") == "plan":  # the planner searches the codebase and writes a markdown plan; the TUI shows it and hands it to the executor
+            if m.get("edit") in ("plan_file", "plan_codebase"):  # the planner searches the open file or the codebase and writes a markdown plan; the TUI shows it and hands it to the executor
                 plan = await ask(self.model, session, m["prompt"], lock, m["path"], buffer, emit, think=m.get("think", False), force=force, ctx=ctx, memo=self.mentions(m["prompt"]) + self.memo(),
-                                 tools=(grep_tools or {}).get("grep_codebase"), scope="codebase", write=PLAN_SYSTEM)
+                                 tools=(grep_tools or {}).get("grep_" + m["edit"].removeprefix("plan_")), scope=m["edit"].removeprefix("plan_"), write=PLAN_SYSTEM)
                 if not plan.strip():
                     return await send(type="error", ref=ref, text="The planner wrote no plan. Press Up and Enter to retry.")
                 plans = self.root / PLAN_DIR  # inside the project, so the planner's grep and the plan's Tweak can reach it; the .gitignore keeps plans out of commits
