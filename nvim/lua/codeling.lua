@@ -17,7 +17,10 @@ local function logbuf()
   if not (log_buf and vim.api.nvim_buf_is_valid(log_buf)) then
     log_buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_name(log_buf, "codeling://log")
+    vim.bo[log_buf].bufhidden = "hide"
   end
+  if not vim.api.nvim_buf_is_loaded(log_buf) then vim.fn.bufload(log_buf) end -- an unloaded buffer has no lines at all
+  if vim.api.nvim_buf_line_count(log_buf) == 0 then vim.api.nvim_buf_set_lines(log_buf, 0, -1, false, { "" }) end
   return log_buf
 end
 

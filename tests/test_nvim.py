@@ -157,3 +157,20 @@ wait("the setting", function() return table.concat(vim.fn.readfile("%s"), ""):fi
     assert code == 0, out
     assert json.loads((tmp_path / "settings.json").read_text()) == {"format": "tool", "think": 0, "attempts": 2, "model": "default", "executor": "local"}
     srv.close()
+
+
+async def test_the_log_survives_being_deleted_with_bdelete(tmp_path):
+    class Answer:
+        async def chat(self, messages, tools, think=False, on_delta=None):
+            return {"content": "fine"}
+
+    root, d, srv, ws = await session(tmp_path, Answer())
+    code, out = await nvim(tmp_path, d, srv, root, """
+vim.cmd("edit contacts.py")
+vim.cmd("CodelingLog")
+vim.cmd("bdelete")
+vim.cmd("6,13CodelingAsk what happens on error?")
+wait("an answer", function() return find("codeling://answer") end)
+""")
+    assert code == 0 and "attempt to" not in out, out
+    srv.close()
