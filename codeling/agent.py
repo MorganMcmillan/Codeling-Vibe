@@ -1,5 +1,6 @@
 """Agent loop. Talks to the model (OpenAI-compatible llama-server) and to the MCP tool server.
 The lock/base_hash/mode are injected here, in code; the model never sees or controls them."""
+import asyncio
 import json
 import re
 
@@ -79,6 +80,18 @@ class Model:
         self.url, self.stop = url, list(stop)
         self.max_tokens = None  # experiments set a fixed cap; None keeps the default (thinking budget + 1500)
 
+    async def wait_ready(self, give_up=120):
+        """llama-server answers 503 on /health while it loads the model: wait for it (every 2 s, up to give_up s) instead of failing the request.
+        Any other answer, or none at all, goes on: the request itself then reports what is wrong."""
+        async with httpx.AsyncClient(timeout=5) as c:
+            for _ in range(give_up // 2):
+                try:
+                    if (await c.get(f"{self.url}/health")).status_code != 503:
+                        return
+                except httpx.HTTPError:
+                    return
+                await asyncio.sleep(2)
+
     async def chat(self, messages, tools, think=False, on_delta=None) -> dict:
         """Streams the reply. on_delta(kind, text) sees every fragment as it arrives: kind is thinking | content | tool."""
         budget = DEFAULT_THINK if think is True else int(think or 0)  # `think` is a token budget for the reasoning; 0 = off
@@ -86,6 +99,7 @@ class Model:
         body = {"messages": messages, "temperature": 0.2, "max_tokens": self.max_tokens or (budget + 1500 if budget else 1024), "stop": self.stop,
                 "chat_template_kwargs": {"enable_thinking": bool(budget)}, "stream": True} | ({"tools": tools} if tools else {})
         content, reasoning, calls, finish = "", "", {}, None
+        await self.wait_ready()
         async with httpx.AsyncClient(timeout=600) as c, c.stream("POST", f"{self.url}/v1/chat/completions", json=body) as r:
             r.raise_for_status()
             async for line in r.aiter_lines():

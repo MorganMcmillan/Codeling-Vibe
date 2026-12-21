@@ -881,3 +881,32 @@ async def test_plan_file_pins_the_planners_grep_to_the_open_file_and_plan_codeba
         seen[edit] = json.dumps(model.last)
         srv.close()
     assert "other.py" not in seen["plan_file"] and "other.py" in seen["plan_codebase"]
+
+
+async def test_a_model_that_is_still_loading_is_waited_for_not_reported_as_a_503():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from codeling.agent import Model
+    health = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):  # llama-server: 503 on /health until the model is loaded
+            health.append(1)
+            self.send_response(503 if len(health) == 1 else 200)
+            self.end_headers()
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(503 if len(health) < 2 else 200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "hi"}}]}).encode() + b"\n\ndata: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("localhost", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    msg = await Model(f"http://localhost:{srv.server_address[1]}").chat([{"role": "user", "content": "x"}], [])
+    srv.shutdown()
+    assert msg["content"] == "hi" and len(health) == 2
