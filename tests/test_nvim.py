@@ -146,3 +146,14 @@ wait("the proposal to close", function() return not find("codeling://proposal") 
     assert code == 0, out
     assert NEW in (root / "contacts.py").read_text()
     srv.close()
+
+
+async def test_set_model_saves_the_choice_and_fits_the_thinking_budget(tmp_path):
+    root, d, srv, ws = await session(tmp_path, Fixed("edit_range", {"new_text": NEW}))
+    code, out = await nvim(tmp_path, d, srv, root, """
+vim.cmd("CodelingSetModel default")
+wait("the setting", function() return table.concat(vim.fn.readfile("%s"), ""):find("default") end)
+""" % (tmp_path / "settings.json"))
+    assert code == 0, out
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"format": "tool", "think": 0, "attempts": 2, "model": "default", "executor": "local"}
+    srv.close()

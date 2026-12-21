@@ -256,6 +256,11 @@ function handlers.saved(m)
   notify("saved: " .. m.commit)
   if r.run and run == r.run then run.i = run.i + 1; vim.schedule(next_step) end
 end
+function handlers.models(m)
+  vim.ui.select(m.models, { prompt = "Codeling model", format_item = function(e) return (e.id == m.current and "* " or "  ") .. e.label end }, function(e)
+    if e then send({ type = "model.set", id = e.id }) end
+  end)
+end
 function handlers.shell(m) log(m.text:gsub("%s+$", "")); log(("exit %d"):format(m.code)) end
 function handlers.audit(m)
   for _, x in ipairs(m.rows) do log(("audit %s %s %s %dB"):format(x.ts, x.tool, x.outcome, x.bytes)) end
@@ -345,6 +350,10 @@ function M.log()
   vim.cmd("botright split")
   vim.api.nvim_win_set_buf(0, logbuf())
   vim.api.nvim_win_set_cursor(0, { vim.api.nvim_buf_line_count(logbuf()), 0 })
+end
+
+function M.set_model(id)
+  if start() then send(id and { type = "model.set", id = id } or { type = "models.get" }) end
 end
 
 function M.send(m) if start() then n = n + 1; send(vim.tbl_extend("force", { ref = "nvim-" .. n }, m)) end end

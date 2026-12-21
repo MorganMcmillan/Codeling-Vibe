@@ -13,8 +13,8 @@ from pathlib import Path
 from websockets import connect
 
 from codeling import steps
-from codeling.cloud import CLOUD_MODELS, load_key
-from codeling.launch import Launcher
+from codeling.cloud import CLOUD_MODELS, check_key, load_key
+from codeling.launch import Launcher, models
 from codeling.locks import text_hash
 from codeling.version import code_stamp
 
@@ -64,6 +64,29 @@ async def run(a):
     if s["model"] in CLOUD_IDS:  # the daemon starts on the local model
         await ws.send(json.dumps({"type": "model.use", "cloud": s["model"], "key": load_key()}))
 
+    async def set_model(model_id):
+        """What CodelingApp.apply_model does: remember the choice, fit the thinking budget, restart the model server we started."""
+        entry = next((e for e in models() if e["id"] == model_id), None)
+        if entry is None:
+            return out(type="error", text=f"unknown model {model_id}")
+        key = load_key() if entry.get("cloud") else None
+        if entry.get("cloud") and (not key or await check_key(key) == "invalid"):
+            return out(type="error", text="no working Anthropic API key: put it in ~/.config/codeling/anthropic_key (or ANTHROPIC_API_KEY)")
+        await ws.send(json.dumps({"type": "model.use", "cloud": model_id if entry.get("cloud") else None, "key": key}))
+        cur = load_settings(a.settings)
+        cur["model"] = model_id
+        cur["think"] = (cur["think"] or 1024) if entry["thinks"] else 0
+        Path(a.settings).write_text(json.dumps(cur, indent=2))
+        out(type="event", text=f"model: {entry['label']}")
+        if launcher:
+            for msg, _ in await launcher.switch_model(model_id):
+                out(type="event", text=msg)
+            if "model" in launcher.procs:
+                why = await launcher.model_ready()
+                out(type="event", text="model server ready" if why is None else why)
+        elif not entry.get("cloud"):
+            out(type="event", text="connect mode: restart your own model server with this model")
+
     async def from_daemon():
         async for raw in ws:
             m = json.loads(raw)
@@ -82,6 +105,12 @@ async def run(a):
             s = load_settings(a.settings)
             if m["type"] == "span":  # answered here, never sent on
                 out(type="span", ref=m["ref"], result=steps.span(m["text"], m["path"], m.get("symbol"), m.get("line")))
+                continue
+            if m["type"] == "models.get":
+                out(type="models", models=[{"id": e["id"], "label": e["label"]} for e in models()], current=s["model"])
+                continue
+            if m["type"] == "model.set":  # a restart can take long: do not hold up the other messages
+                asyncio.create_task(set_model(m["id"]))
                 continue
             if m["type"] == "prompt":
                 m |= dict(think=s["think"], attempts=s["attempts"], format=s["format"])
