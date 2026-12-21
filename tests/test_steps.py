@@ -23,7 +23,7 @@ def test_span_finds_symbols_with_their_decorators_and_methods_by_class():
     assert "defined 2 times" in span(SRC, "a.py", symbol="load")  # the function and the method: ambiguous
     src = SRC.replace("    def load(self)", "    def get(self)")
     assert span(src, "a.py", symbol="load") == (4, 6)  # the decorator line is part of it
-    assert "not found" in span(SRC, "a.py", symbol="nope")
+    assert "not found" in span(SRC, "a.py", symbol="nope") and "it has: load, Box, Box.load, Box.put" in span(SRC, "a.py", symbol="nope")  # the retry sees what exists
     assert "not a Python file" in span("x\n", "a.md", symbol="x")
 
 
@@ -77,3 +77,9 @@ def test_parse_takes_tasks_with_raw_newlines_and_a_code_fence_inside():
     reply = 'Here:\n```json\n[{"file": "a.py", "edit": "replace", "symbol": "f", "task": "write\n```python\nreturn 1\n```\nthen stop"}]\n```\nDone.'
     got = parse(reply)
     assert got[0]["task"].startswith("write\n```python") and got[0]["symbol"] == "f"
+
+
+def test_span_finds_a_module_level_constant_but_not_a_local_one():
+    src = 'import json\n\nDB = "contacts.json"\nSIZE: int = 3\n\n\ndef f():\n    DB = 1\n'
+    assert span(src, "a.py", symbol="DB") == (3, 3) and span(src, "a.py", symbol="SIZE") == (4, 4)
+    assert "it has: DB, SIZE, f" in span(src, "a.py", symbol="nope")

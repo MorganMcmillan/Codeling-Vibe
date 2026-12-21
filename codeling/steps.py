@@ -11,7 +11,7 @@ EDITS = ("replace", "insert", "delete", "create")
 
 def span(text, path, symbol=None, line=None):
     """(start, end), 1-based and inclusive, of the anchor in text, or a problem string. symbol: a function or class (Class.method allowed,
-    decorators included), Python only; line: an existing line, compared without surrounding spaces, that must occur exactly once."""
+    decorators included) or a module-level constant (NAME = ...), Python only; line: an existing line, compared without surrounding spaces, that must occur exactly once."""
     if symbol:
         if not str(path).endswith(".py"):
             return f"symbol {symbol!r} given for {path}, which is not a Python file: use line"
@@ -19,19 +19,26 @@ def span(text, path, symbol=None, line=None):
             tree = ast.parse(text)
         except SyntaxError as e:
             return f"{path} does not parse (line {e.lineno}), so {symbol!r} cannot be found"
-        hits = []
+        hits, names = [], []
 
         def walk(node, prefix):
             for n in ast.iter_child_nodes(node):
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.append(prefix + n.name)
                     if symbol in (n.name, prefix + n.name):
                         hits.append((min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno))
                     walk(n, prefix + n.name + ".")
+                elif not prefix and isinstance(n, (ast.Assign, ast.AnnAssign)):  # a module-level constant such as DB = "x.json"
+                    for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                        if isinstance(t, ast.Name):
+                            names.append(t.id)
+                            if t.id == symbol:
+                                hits.append((n.lineno, n.end_lineno))
 
         walk(tree, "")
         if len(hits) == 1:
             return hits[0]
-        return f"symbol {symbol!r} not found in {path}" if not hits else f"symbol {symbol!r} is defined {len(hits)} times in {path}: use Class.name"
+        return f"symbol {symbol!r} not found in {path}; it has: {', '.join(names[:20]) or 'nothing'}" if not hits else f"symbol {symbol!r} is defined {len(hits)} times in {path}: use Class.name"
     if line is not None:
         rows = [i for i, l in enumerate(text.splitlines(), 1) if l.strip() == line.strip()]
         if len(rows) == 1:

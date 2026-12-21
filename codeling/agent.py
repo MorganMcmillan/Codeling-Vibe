@@ -330,7 +330,7 @@ PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry it out
 
 LOCATE_SYSTEM = ("You turn a plan into steps for a smaller model that makes ONE edit per step, in order. You cannot see the project. "
                  "Your FIRST reply must be a call to the grep tool (a regex for identifiers from the plan, several guesses at once with |, names as they appear in code); use read_range on a hit for the lines around it. "
-                 "Then reply with ONLY a ```json block: a list of steps, each {\"file\": path, \"edit\": \"replace\" | \"insert\" | \"delete\" | \"create\", \"symbol\": a function or class name (Class.method for a method), "
+                 "Then reply with ONLY a ```json block: a list of steps, each {\"file\": path, \"edit\": \"replace\" | \"insert\" | \"delete\" | \"create\", \"symbol\": a function or class name (Class.method for a method) or a module-level constant such as DB, "
                  "or \"line\": one existing line copied exactly, \"task\": what to do, \"tests\": optional, the names of the tests that must pass after this step (a shared prefix like test_gain_xp is fine)}. "
                  "replace and delete need a symbol or a line: the whole function or class (or that one line) is what the edit may change. To change code inside a function, replace the whole function; to add a method, replace the method it should follow and ask for both. "
                  "insert adds a NEW top-level definition after the symbol (or at the end of the file when there is no symbol or line). create makes a new empty file (give it an extension) and writes its task into it; later steps may then use that file. "
