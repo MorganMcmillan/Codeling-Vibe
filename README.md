@@ -60,6 +60,15 @@ Failed attempts: the second settings slider (F7), 1 to 5, is how many failed att
 
 Empty files: an edit into an empty file (or a locked range of blank lines) works in every mode; in insert mode the model needs no anchor line there.
 
+## Neovim plugin (`nvim/`)
+
+Use Codeling from Neovim instead of the TUI. Add the folder to the runtimepath (lazy.nvim: `{ dir = "/path/to/Codeling-Vibe/nvim" }`; optional `require("codeling").setup{ port = 8765, connect = false }`). The first command starts the daemon and the model server for Neovim's current directory through `codeling/nvim_bridge.py` (a small relay: Neovim has no websocket client) and stops what it started when Neovim quits; `connect = true` only connects to ones you started. Model, thinking, attempts, format and executor come from `settings.json`, read on every prompt.
+
+Select lines in any way Vim allows (any visual mode counts as the lines it covers; no range means the cursor line), then run a command. Without text after it, it asks for the prompt.
+`:CodelingReplace`, `:CodelingInsert`, `:CodelingDelete` (`!` = highlight mode instead of strict), `:CodelingAsk`, `:CodelingGrepFile`, `:CodelingGrepCodebase`, `:CodelingPlanFile`, `:CodelingPlanCodebase`, `:CodelingShell cmd`, `:CodelingStop`, `:CodelingForce`, `:CodelingNewSession`, `:CodelingAudit`, `:CodelingLog` (events, streamed model output, shell output, errors).
+
+A proposal opens in a new tab, the original lines on the left and the proposal buffer on the right, in diff mode. Editing that buffer is the tweak, and a Codeling command run inside it asks the model about the proposal's lines (it sees only the proposal as its file). `:w` accepts: the file is saved and committed on `codeling/scratch`, and the source buffer reloads. `:q` (`:q!` after edits) rejects. A syntax error refuses the save and leaves the proposal open. If the source buffer changed since the prompt, `:w` is refused: reject and ask again. Answers open in a split. A plan opens as its file in `.codeling/plans/`; `:w` approves it and the steps run one at a time, each a proposal in the same way (rejecting skips the step, `:CodelingStop` ends the run). Not in the plugin: batch mode, the settings screen, file create/rename commits.
+
 ## Indexer (DESIGN.md M1) and the Crypt experiment
 
 `codeling/index.py` indexes a project (Python `ast`; in-memory SQLite: `files`, `symbols`, `edges`, rebuilt incrementally by content hash). `python -m codeling.index ROOT [--outline PATH | --search QUERY | --context PATH START END --prompt WORDS]`.
