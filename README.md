@@ -60,6 +60,10 @@ Failed attempts: the second settings slider (F7), 1 to 5, is how many failed att
 
 Empty files: an edit into an empty file (or a locked range of blank lines) works in every mode; in insert mode the model needs no anchor line there.
 
+## On a phone over SSH
+
+Run `python -m codeling.app` in an SSH app on the phone. Below 80 columns the layout changes: no file list (open files with Open, or Ctrl+O), popups fill the screen, and a tap bar replaces the footer: Open, Save, Batch, Strict (strict/highlight), Settings, and More (new file, rename, new session, copy output, audit). The key hints in popups can be tapped too. Esc and the Vim keys come from the SSH app's own key row, and tapping needs an SSH app that passes taps on as mouse clicks. Run it inside `tmux` (with `set -g mouse on`): without it, a dropped connection closes Codeling and stops the model server it started. `y` and Copy output copy to the clipboard of the computer Codeling runs on, not the phone's.
+
 ## Herdr
 
 Run the TUI in a terminal of the [Herdr](https://herdr.dev) desktop app and it shows up in the Agents list as `codeling`; nothing to install or configure. It reports **working** (the model is running, or a plan's steps are being carried out), **blocked** (a proposed edit or a plan waits for you), **done** (the model finished) or **idle**, by writing OSC 7501 status sequences to its terminal. Outside Herdr it writes nothing. Not supported: Herdr's older terminal version (it takes reports another way) and the Neovim plugin.

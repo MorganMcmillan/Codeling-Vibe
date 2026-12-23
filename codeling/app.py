@@ -65,6 +65,7 @@ class HistoryInput(Input):
         next(a for a in self.ancestors if isinstance(a, EditorPane)).query_one(Code).focus()
 
 
+CANCEL = "[@click=screen.cancel]Cancel (Esc)[/]"  # tappable: a phone keyboard may have no Esc
 SCROLLOFF = 3  # rows kept between the cursor and the top / bottom edge while scrolling
 
 
@@ -250,7 +251,12 @@ class EditorPane(Vertical):
             top = y - so
         elif y > top + h - 1 - so:
             top = y - (h - 1 - so)
-        wrap.scroll_to(y=max(0, top), animate=False)
+        w, x, left = wrap.scrollable_content_region.width, GUTTER + self.ed.col, round(wrap.scroll_x)
+        if x < w:
+            left = 0  # keeps the line numbers in view whenever the cursor fits beside them
+        elif not left <= x < left + w:
+            left = x - w // 2
+        wrap.scroll_to(x=left, y=max(0, top), animate=False)  # sideways only matters on a narrow screen, where #code is as wide as its longest line
         if tries and wrap.virtual_size.height < self.ed.hi - self.ed.lo + 1:  # the layout has not grown to the new text yet, so the scroll was clamped: redo it
             self.set_timer(0.02, lambda: self.scroll_view(align, tries - 1))
 
@@ -769,7 +775,10 @@ class BatchScreen(ModalScreen):
         with Vertical(id="settings"):
             yield Static(Text(f"Queue {self.where}", style="bold"))
             yield Static(Text(self.first[:70], style="dim"))
-            yield Static(Text("R  replace these lines     I  insert new code after them     D  delete them     Esc  cancel"))
+            yield Static("[@click=screen.kind('replace')]R  replace these lines[/]")
+            yield Static("[@click=screen.kind('insert')]I  insert new code after them[/]")
+            yield Static("[@click=screen.kind('delete')]D  delete them[/]")
+            yield Static("[@click=screen.cancel]Esc  cancel[/]")
             yield Input(id="task", placeholder="(optional) extra instructions for this selection")
 
     def on_mount(self):
@@ -779,7 +788,8 @@ class BatchScreen(ModalScreen):
         if self.kind:
             return
         if kind == "delete":
-            return self.dismiss(("delete", ""))
+            self.dismiss(("delete", ""))  # not returned: a tapped link awaits what the action returns, and would wait for itself
+            return
         self.kind = kind
         box = self.query_one(Input)
         box.display, box.disabled = True, False
@@ -804,7 +814,9 @@ class BatchRunScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
             yield Static(Text(f"{self.n} queued edit(s)", style="bold"))
-            yield Static(Text("Enter  approve, then type the one prompt for all of them     D  discard the queue     Esc  keep queueing"))
+            yield Static("[@click=screen.run]Enter  approve, then type the one prompt for all of them[/]")
+            yield Static("[@click=screen.discard]D  discard the queue[/]")
+            yield Static("[@click=screen.keep]Esc  keep queueing[/]")
 
     def action_run(self):
         self.dismiss("run")
@@ -860,7 +872,7 @@ ATTEMPT_STOPS = (1, 2, 3, 4, 5)  # failed attempts in a row before a bad (syntax
 class Slider(Static, can_focus=True):
     """A row of stops; click one or use Left/Right (h/l), Home, End."""
     BINDINGS = [("left,h", "step(-1)", "less"), ("right,l", "step(1)", "more"), ("home", "pick(0)", "min"), ("end", "pick(-1)", "max")]
-    W = 8  # columns per stop
+    W = 8  # columns per stop, fewer when they would not fit (see step_width)
 
     class Changed(Message):
         def __init__(self, slider, value):
@@ -875,12 +887,17 @@ class Slider(Static, can_focus=True):
     def value(self):
         return self.stops[self.i]
 
+    @property
+    def step_width(self):
+        return max(1, min(self.W, self.size.width // len(self.stops)))
+
     def render(self):
+        w = self.step_width
         track, labels = Text(), Text()
         for n, s in enumerate(self.stops):
             on = n == self.i
-            track.append(("●" if on else "○") + ("─" * (self.W - 1) if n < len(self.stops) - 1 else ""), style="bold" if on else "dim")
-            labels.append(("off" if s == 0 else str(s)).ljust(self.W), style="bold" if on else "dim")
+            track.append(("●" if on else "○") + ("─" * (w - 1) if n < len(self.stops) - 1 else ""), style="bold" if on else "dim")
+            labels.append(("off" if s == 0 else str(s)).ljust(w), style="bold" if on else "dim")
         return Text("\n").join([track, labels])
 
     def set(self, value):  # from code: no Changed message
@@ -902,16 +919,17 @@ class Slider(Static, can_focus=True):
 
     def on_click(self, e):
         self.focus()
-        self.pick(e.x // self.W)
+        self.pick(e.x // self.step_width)
 
 
 class SettingsScreen(ModalScreen):
     """Settings. Changes apply at once and are saved."""
+    AUTO_FOCUS = ""  # on_mount picks the focus; the automatic one would scroll Close out of view on a small screen
     BINDINGS = [("escape", "close", "close"), ("ctrl+comma", "close", "close"), ("f7", "close", "close")]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
-            yield Static(Text("Settings", style="bold"))
+            yield Static("[b]Settings[/b]   [@click=screen.close]Close (Esc)[/]")
             choices = [(m["label"], m["id"]) for m in models()]
             current = self.app.settings["model"]
             yield Static(Text("Model. Switching restarts the model server that Codeling started; it can take a while to load.", style=""))
@@ -929,7 +947,7 @@ class SettingsScreen(ModalScreen):
             yield Static(Text("Tab switches slider, Left/Right or click to change. Esc, F7 or Ctrl+, closes this.", style="dim"))
 
     def on_mount(self):
-        self.query_one("#think").focus()
+        self.query_one("#think").focus(scroll_visible=False)
 
     async def on_select_changed(self, e):
         if e.select.id == "model" and e.value != self.shown:
@@ -973,7 +991,8 @@ class SearchScreen(ModalScreen):
         with Vertical(id="settings"):
             yield Static(Text("Search down (/)" if self.prefix == "/" else "Search up (?)", style="bold"))
             yield Input(id="search", placeholder="regex or text")
-            yield Static(Text("Enter to search, then n / N for the next / previous match. Esc cancels.", style="dim"))
+            yield Static(Text("Enter to search, then n / N for the next / previous match.", style="dim"))
+            yield Static(CANCEL)
 
     def on_mount(self):
         self.query_one(Input).focus()
@@ -998,7 +1017,8 @@ class NameScreen(ModalScreen):
         with Vertical(id="settings"):
             yield Static(Text(self.title_text, style="bold"))
             yield Input(self.value, id="name", placeholder="path/to/file.py", suggester=SuggestFromList(self.files, case_sensitive=True) if self.files else None)
-            yield Static(Text("Enter to accept, Esc to cancel. A name without an extension gets .py.", style="dim"))
+            yield Static(Text("Enter to accept. A name without an extension gets .py.", style="dim"))
+            yield Static(CANCEL)
 
     def on_mount(self):
         self.query_one(Input).focus()
@@ -1020,7 +1040,8 @@ class KeyScreen(ModalScreen):
         with Vertical(id="settings"):
             yield Static(Text("Claude needs an Anthropic API key", style="bold"))
             yield Input(password=True, placeholder="sk-ant-...", id="key")
-            yield Static(Text("Enter to check and save it (in ~/.config/codeling/), Esc to cancel.", style="dim"), id="keystatus")
+            yield Static(Text("Enter to check and save it (in ~/.config/codeling/).", style="dim"), id="keystatus")
+            yield Static(CANCEL)
 
     def on_mount(self):
         self.query_one(Input).focus()
@@ -1044,14 +1065,31 @@ class CodelingApp(App):
     #vstatus {height: 1;} Splitter.y {height: 1; background: $panel;} Splitter.x {width: 1; background: $panel;} Splitter:hover {background: $accent;}
     #log {height: 10; border: round gray;} Collapsible {padding: 0; margin: 0;}
     #promptrow {height: 3;} #prompt {width: 1fr;} #editmode {width: 18;} #executor {width: 30;} #stop {width: 8;} #force {width: 16;}
-    #settings {width: 80; height: auto; background: $surface; border: thick $accent; padding: 1;}
+    #settings {width: 80; max-width: 100%; height: auto; max-height: 100%; overflow-y: auto; background: $surface; border: thick $accent; padding: 1;}
     #settings Static {margin-bottom: 1;} Slider {height: 2; margin-bottom: 1;} Slider:focus {background: $boost;}
     #modal {width: 95%; height: 95%; background: $surface; border: thick $accent; padding: 1;}
     #body {height: 1fr;} #buttons {height: 3;} #stoprun {background: purple; color: white;}
     #diff, #head {height: auto;} #warn {height: auto; margin-bottom: 1;}
     #modal > Static {height: auto;} #modal > EditorPane {height: 1fr;} #tweakbtns {height: 3;} #modal #log {height: auto; max-height: 8;}
     ModalScreen {align: center middle;}
+    #tapbar {display: none; height: 1;} #tapbar Button {min-width: 1;}
+    .-short #log, .-narrow #log {height: 5;}
+    .-narrow {
+        #side, #sidesplit, Footer {display: none;}
+        #tapbar {display: block;}
+        #codewrap {overflow-x: auto; scrollbar-size-horizontal: 0;} #code {width: auto; min-width: 100%;}
+        #vstatus {height: auto; max-height: 2;}
+        #promptrow {layout: grid; grid-size: 2; grid-columns: 18 1fr; grid-rows: auto; height: auto;}
+        #prompt {column-span: 2; width: 100%;}
+        #promptrow Button, #promptrow Select {width: 100%; height: 1;} #promptrow Button {border: none;}
+        #promptrow SelectCurrent {border: none; padding: 0 1 0 0; height: 1;}
+        #modal {width: 100%; height: 100%; border: none; padding: 0;}
+        #buttons {layout: grid; grid-size: 2; grid-rows: 1; grid-gutter: 1; height: auto;}
+        #buttons Button {width: 100%; height: 1; min-width: 1; border: none;}
+    }
     """
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (80, "-wide")]  # -narrow: a phone over SSH
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (30, "-tall")]
     BINDINGS = [("f2", "mode", "strict/highlight"), ("f3", "audit", "audit"), ("f5", "edit", "edit mode"), Binding("shift+tab", "edit", "edit mode", priority=True, show=False),
                 ("ctrl+s", "save", "save"), ("ctrl+o", "open_file", "open file"), ("f4", "batch", "batch mode"), ("f6", "stop", "stop model"), ("f8", "force", "force output"),
                 ("f9", "new_session", "new session"), ("f10", "copy_output", "copy output"), ("f7", "settings", "settings"), Binding("ctrl+comma", "settings", "settings", show=False)]  # ctrl+, only reaches terminals that report it; F7 always works
@@ -1091,12 +1129,20 @@ class CodelingApp(App):
             yield Splitter("#side", "x", 1, id="sidesplit")
             self.main = EditorPane(self.register, main=True, id="main")
             yield self.main
+        with Horizontal(id="tapbar"):  # replaces the footer on a narrow screen
+            for label, action in [("Open", "open_file"), ("Save", "save"), ("Batch", "batch"), ("Strict", "mode"), ("Settings", "settings"), ("More", "command_palette")]:
+                b = Button(label, action=f"app.{action}", compact=True)
+                b.styles.width, b.styles.line_pad = len(label) + 1, 0  # without a button's usual padding all six fit in 38 columns
+                yield b
         yield Footer()
 
     def get_system_commands(self, screen):
         yield from super().get_system_commands(screen)
         yield SystemCommand("New file", "Create an empty .py file in the project", self.action_new_file)
         yield SystemCommand("Rename file", "Rename the selected file", self.action_rename_file)
+        yield SystemCommand("New session", "Forget the earlier requests the model is shown", self.action_new_session)
+        yield SystemCommand("Copy output", "Copy the model's latest output", self.action_copy_output)
+        yield SystemCommand("Audit", "Show the audit log", self.action_audit)
 
     def on_button_pressed(self, e):
         if e.button.id in ("newfile", "renamefile"):
@@ -1154,7 +1200,7 @@ class CodelingApp(App):
             self._driver.write(herdr.sequence("done" if finished else now[0], now[1]))
 
     async def on_mount(self):
-        for b in self.query("#filebtns Button"):
+        for b in self.query("#filebtns Button, #tapbar Button"):
             b.can_focus = False
         if self.in_herdr:
             self.report_state()  # now: the timer only starts ticking after the daemon is up

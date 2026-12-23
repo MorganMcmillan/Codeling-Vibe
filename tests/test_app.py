@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.widgets import Button, Collapsible, Input, OptionList, Static
 
 from codeling.agent import Model
-from codeling.app import Answer, CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
+from codeling.app import Answer, BatchScreen, CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
 from codeling.daemon import Daemon
 
 
@@ -875,3 +875,99 @@ async def test_select_manually_after_a_plan_enters_batch_mode_with_the_plan_as_c
         await pilot.press("enter")
         await wait(pilot, lambda: not app.main.job)
         assert "# validated" in read(root) and agent.tasks == ["Carry out the approved plan for this selection."]
+
+
+PHONE = (45, 24)
+
+
+async def tap(pilot, text):
+    """Tap where `text` is drawn on the screen; fails when it is not visible."""
+    await pilot.pause(0.2)
+    for y, strip in enumerate(pilot.app.screen._compositor.render_strips(pilot.app.size)):
+        if (x := strip.text.find(text)) >= 0:
+            await pilot.click(offset=(x + 1, y))
+            return await pilot.pause(0.2)
+    raise AssertionError(f"{text!r} is not on the screen")
+
+
+def on_screen(app, *ids):
+    return all((w := app.screen.query_one(i)).region.area and app.screen.region.contains_region(w.region) for i in ids)
+
+
+async def test_phone_layout_swaps_the_sidebar_and_footer_for_a_tap_bar(tmp_path):
+    async with running(tmp_path, Rec(), size=(38, 20)) as (app, pilot, root, d):
+        assert not app.query_one("#side").display and not app.query_one("Footer").display
+        assert app.query_one("#prompt").size.width > 25
+        bar = list(app.query("#tapbar Button"))
+        assert len(bar) == 6 and all(app.screen.region.contains_region(b.region) for b in bar)
+        await tap(pilot, "Strict")
+        assert app.main.mode == "highlight"
+        await tap(pilot, "Open")
+        await pilot.press(*"contacts.py", "enter")
+        await wait(pilot, lambda: app.main.path == "contacts.py")
+        assert app.focused.id == "code"
+        await pilot.resize_terminal(140, 50)
+        await wait(pilot, lambda: app.query_one("#side").display)
+        assert app.query_one("Footer").display and not app.query_one("#tapbar").display and app.query_one("#log").outer_size.height == 10
+
+
+async def test_phone_running_model_can_be_stopped_by_tapping(tmp_path):
+    async with running(tmp_path, Hang(), size=PHONE) as (app, pilot, root, d):
+        await app.open_path("contacts.py")
+        await wait(pilot, lambda: app.main.path)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: d.tasks)
+        await pilot.pause(0.2)
+        app.query_one("#executor").display = True  # the fullest the row gets: a plan is running
+        await pilot.pause(0.2)
+        assert on_screen(app, "#prompt", "#stop", "#force", "#editmode", "#executor")
+        await pilot.click("#stop")
+        await wait(pilot, lambda: app.main.busy_since is None)
+
+
+async def test_phone_proposal_shows_every_button(tmp_path):
+    async with running(tmp_path, Rec(), size=PHONE) as (app, pilot, root, d):
+        got = []
+        app.push_screen(ProposalScreen({"start": 1, "end": 1, "new_text": "x = 1\n" * 60, "summary": "s"}, "y = 1\n", "a.py", "strict", "replace", "Step 2/5"), got.append)
+        await pilot.pause(0.3)
+        assert on_screen(app, "#approve", "#tweak_btn", "#deny", "#stoprun")
+        await pilot.click("#deny")
+        await wait(pilot, lambda: got)
+        assert got[0][0] == "deny"
+
+
+async def test_phone_popups_work_without_keys(tmp_path):
+    async with running(tmp_path, Rec(), size=PHONE) as (app, pilot, root, d):
+        got = []
+        app.push_screen(BatchScreen("a.py", 0, 1, "x = 1"), got.append)
+        await tap(pilot, "delete them")
+        assert got == [("delete", "")]
+        app.push_screen(NameScreen("New file"), got.append)
+        await tap(pilot, "Cancel (Esc)")
+        assert got[1] is None
+        await tap(pilot, "Settings")
+        slider = app.screen.query_one("#think", Slider)
+        slider.scroll_visible(animate=False)
+        await tap(pilot, "4096")
+        assert slider.value == 4096
+        app.screen.query_one("#settings").scroll_home(animate=False)
+        await tap(pilot, "Close (Esc)")
+        assert not isinstance(app.screen, SettingsScreen)
+        await tap(pilot, "Settings")  # Close is in view right after opening
+        await tap(pilot, "Close (Esc)")
+        assert not isinstance(app.screen, SettingsScreen)
+
+
+async def test_phone_view_follows_the_cursor_along_a_long_line(tmp_path):
+    async with running(tmp_path, Rec(), size=PHONE) as (app, pilot, root, d):
+        app.main.apply_text("x = '" + "a" * 100 + "END'\ny = 1\n")
+        wrap = app.main.query_one("#codewrap")
+        app.main.query_one("#code").focus()
+        app.main.ed.col = 108
+        app.main.redraw()
+        await wait(pilot, lambda: wrap.scroll_x > 0)
+        await tap(pilot, "END")  # visible, and a tap in the scrolled view lands on the right character
+        assert app.main.ed.lines[0][app.main.ed.col] == "N"
+        app.main.ed.set_cursor(1, 0)
+        app.main.redraw()
+        await wait(pilot, lambda: wrap.scroll_x == 0)
