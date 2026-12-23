@@ -62,7 +62,7 @@ Empty files: an edit into an empty file (or a locked range of blank lines) works
 
 ## Herdr
 
-Run the TUI in a [Herdr](https://herdr.dev) pane and it shows up there as the agent `codeling`; nothing to install or configure. It reports **working** (the model is running, or a plan's steps are being carried out), **blocked** (a proposed edit or a plan waits for you) or **idle** (which Herdr shows as **done** until you look at the pane). Outside Herdr it does nothing. The Neovim plugin does not report.
+Run the TUI in a terminal of the [Herdr](https://herdr.dev) desktop app and it shows up in the Agents list as `codeling`; nothing to install or configure. It reports **working** (the model is running, or a plan's steps are being carried out), **blocked** (a proposed edit or a plan waits for you), **done** (the model finished) or **idle**, by writing OSC 7501 status sequences to its terminal. Outside Herdr it writes nothing. Not supported: Herdr's older terminal version (it takes reports another way) and the Neovim plugin.
 
 ## Neovim plugin (`nvim/`)
 

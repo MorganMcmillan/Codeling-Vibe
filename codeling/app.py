@@ -1056,9 +1056,9 @@ class CodelingApp(App):
                 ("ctrl+s", "save", "save"), ("ctrl+o", "open_file", "open file"), ("f4", "batch", "batch mode"), ("f6", "stop", "stop model"), ("f8", "force", "force output"),
                 ("f9", "new_session", "new session"), ("f10", "copy_output", "copy output"), ("f7", "settings", "settings"), Binding("ctrl+comma", "settings", "settings", show=False)]  # ctrl+, only reaches terminals that report it; F7 always works
 
-    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None, herdr=None):
+    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None, in_herdr=False):
         super().__init__()
-        self.herdr = herdr  # tells Herdr what we are doing; None outside a Herdr pane
+        self.in_herdr, self.reported = in_herdr, None  # reported: the last agent_state() Herdr was told
         self.url, self.ws, self.settings_path, self.launcher, self.root = url, None, Path(settings_path), launcher, root
         self.settings = {"think": 0, "attempts": 2, "model": None, "format": "block", "executor": "local"}  # format: "block" (the model writes a code block) or "tool" (it calls edit_range); think 0: the default model, Qwen, has no thinking mode; model None: the default
         try:
@@ -1146,11 +1146,19 @@ class CodelingApp(App):
             return "blocked", "Plan to review" if isinstance(waiting, PlanScreen) else f"Proposed edit to {waiting.path}"
         return ("working" if self.main.job else "idle"), ""  # a job with nothing running is between two steps
 
+    def report_state(self):
+        """Tell Herdr when agent_state() changed. The driver writes it, so it never lands inside a frame."""
+        if (now := self.agent_state()) != self.reported:
+            finished = now[0] == "idle" and self.reported and self.reported[0] == "working"  # Herdr's "done": a turn ended; it turns idle once seen
+            self.reported = now
+            self._driver.write(herdr.sequence("done" if finished else now[0], now[1]))
+
     async def on_mount(self):
         for b in self.query("#filebtns Button"):
             b.can_focus = False
-        if self.herdr:  # before the daemon, which can take a while
-            self.herdr_worker = self.run_worker(self.herdr.watch(self.agent_state))
+        if self.in_herdr:
+            self.report_state()  # now: the timer only starts ticking after the daemon is up
+            self.set_interval(0.25, self.report_state)
         if self.launcher:  # start the daemon and the model server for the project folder, unless they are already running
             self.launcher.model = self.settings["model"]
             for msg, style in await self.launcher.start():
@@ -1210,9 +1218,8 @@ class CodelingApp(App):
         self.main.log_line(Text("model server ready" if why is None else why, style="green" if why is None else "bold red"))
 
     async def on_unmount(self):
-        if self.herdr:
-            self.herdr_worker.cancel()  # no report may follow the release
-            await self.herdr.release()
+        if self.in_herdr:
+            self._driver.write(herdr.sequence("clear"))
         if self.ws:
             await self.ws.close()  # say goodbye properly; otherwise the daemon sees the socket vanish
         if self.launcher:
@@ -1338,7 +1345,7 @@ def main():
     if not root.is_dir():
         sys.exit(f"{root} is not a folder")
     launcher = Launcher(root)
-    CodelingApp(f"ws://localhost:{launcher.daemon_port}", launcher=launcher, root=root, herdr=herdr.from_env()).run()
+    CodelingApp(f"ws://localhost:{launcher.daemon_port}", launcher=launcher, root=root, in_herdr=herdr.inside()).run()
 
 
 if __name__ == "__main__":
