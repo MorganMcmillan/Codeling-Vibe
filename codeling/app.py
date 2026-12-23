@@ -25,6 +25,7 @@ from textual.widgets import Button, Collapsible, Footer, Header, Input, OptionLi
 from websockets.asyncio.client import connect
 
 from codeling import clip
+from codeling import herdr
 from codeling import steps
 from codeling.cloud import CLOUD_MODELS, check_key, load_key, save_key
 from codeling.launch import Launcher, models
@@ -592,7 +593,7 @@ class EditorPane(Vertical):
 
     async def receive(self, m):
         t = m["type"]
-        if t in ("proposal", "no_proposal", "error", "cancelled", "answer", "plan"):
+        if t in ("proposal", "no_proposal", "error", "cancelled", "answer", "plan", "steps"):
             self.end_live(stopped=t == "cancelled")
         if t == "stream":
             self.live_append(m["sub"], m["text"])
@@ -1055,8 +1056,9 @@ class CodelingApp(App):
                 ("ctrl+s", "save", "save"), ("ctrl+o", "open_file", "open file"), ("f4", "batch", "batch mode"), ("f6", "stop", "stop model"), ("f8", "force", "force output"),
                 ("f9", "new_session", "new session"), ("f10", "copy_output", "copy output"), ("f7", "settings", "settings"), Binding("ctrl+comma", "settings", "settings", show=False)]  # ctrl+, only reaches terminals that report it; F7 always works
 
-    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None):
+    def __init__(self, url="ws://localhost:8765", settings_path=Path(__file__).resolve().parent.parent / "settings.json", launcher=None, root=None, herdr=None):
         super().__init__()
+        self.herdr = herdr  # tells Herdr what we are doing; None outside a Herdr pane
         self.url, self.ws, self.settings_path, self.launcher, self.root = url, None, Path(settings_path), launcher, root
         self.settings = {"think": 0, "attempts": 2, "model": None, "format": "block", "executor": "local"}  # format: "block" (the model writes a code block) or "tool" (it calls edit_range); think 0: the default model, Qwen, has no thinking mode; model None: the default
         try:
@@ -1136,9 +1138,19 @@ class CodelingApp(App):
             return self.main.log_line(Text("Select a file in the list first.", style="yellow"))
         self.push_screen(NameScreen(f"Rename {old} to", old), lambda name: name and name != old and asyncio.create_task(self.send(type="file.rename", path=old, new_path=name)))
 
+    def agent_state(self):
+        """(state, message) for an agent manager: "working", "blocked" (a proposal or plan waits for the user) or "idle"."""
+        if any(p.busy_since is not None for p in self.panes.values()):  # first: the model may be running inside a tweak of a proposal
+            return "working", ""
+        if waiting := next((s for s in reversed(self.screen_stack) if isinstance(s, ProposalScreen)), None):
+            return "blocked", "Plan to review" if isinstance(waiting, PlanScreen) else f"Proposed edit to {waiting.path}"
+        return ("working" if self.main.job else "idle"), ""  # a job with nothing running is between two steps
+
     async def on_mount(self):
         for b in self.query("#filebtns Button"):
             b.can_focus = False
+        if self.herdr:  # before the daemon, which can take a while
+            self.herdr_worker = self.run_worker(self.herdr.watch(self.agent_state))
         if self.launcher:  # start the daemon and the model server for the project folder, unless they are already running
             self.launcher.model = self.settings["model"]
             for msg, style in await self.launcher.start():
@@ -1198,6 +1210,9 @@ class CodelingApp(App):
         self.main.log_line(Text("model server ready" if why is None else why, style="green" if why is None else "bold red"))
 
     async def on_unmount(self):
+        if self.herdr:
+            self.herdr_worker.cancel()  # no report may follow the release
+            await self.herdr.release()
         if self.ws:
             await self.ws.close()  # say goodbye properly; otherwise the daemon sees the socket vanish
         if self.launcher:
@@ -1323,7 +1338,7 @@ def main():
     if not root.is_dir():
         sys.exit(f"{root} is not a folder")
     launcher = Launcher(root)
-    CodelingApp(f"ws://localhost:{launcher.daemon_port}", launcher=launcher, root=root).run()
+    CodelingApp(f"ws://localhost:{launcher.daemon_port}", launcher=launcher, root=root, herdr=herdr.from_env()).run()
 
 
 if __name__ == "__main__":

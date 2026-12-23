@@ -60,6 +60,10 @@ Failed attempts: the second settings slider (F7), 1 to 5, is how many failed att
 
 Empty files: an edit into an empty file (or a locked range of blank lines) works in every mode; in insert mode the model needs no anchor line there.
 
+## Herdr
+
+Run the TUI in a [Herdr](https://herdr.dev) pane and it shows up there as the agent `codeling`; nothing to install or configure. It reports **working** (the model is running, or a plan's steps are being carried out), **blocked** (a proposed edit or a plan waits for you) or **idle** (which Herdr shows as **done** until you look at the pane). Outside Herdr it does nothing. The Neovim plugin does not report.
+
 ## Neovim plugin (`nvim/`)
 
 Use Codeling from Neovim instead of the TUI. Add the folder to the runtimepath (lazy.nvim: `{ dir = "/path/to/Codeling-Vibe/nvim" }`; optional `require("codeling").setup{ port = 8765, connect = false }`). The first command starts the daemon and the model server for Neovim's current directory through `codeling/nvim_bridge.py` (a small relay: Neovim has no websocket client) and stops what it started when Neovim quits; `connect = true` only connects to ones you started. Model, thinking, attempts, format and executor come from `settings.json`, read on every prompt.

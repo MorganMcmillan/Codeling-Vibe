@@ -59,12 +59,12 @@ LOAD = "    cs = load_contacts()\n"
 
 
 @asynccontextmanager
-async def running(tmp_path, model, size=(140, 50)):
+async def running(tmp_path, model, size=(140, 50), herdr=None):
     root = tmp_path / "proj"
     shutil.copytree("sample_project", root)
     d = Daemon(root, model)
     async with websockets.serve(d.serve, "localhost", 0) as srv:
-        app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json")
+        app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=tmp_path / "settings.json", herdr=herdr)
         app.settings["format"] = "tool"  # these tests drive fake models that call tools
         async with app.run_test(size=size) as pilot:
             await pilot.pause(1)
