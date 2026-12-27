@@ -15,6 +15,7 @@ from codeling.locks import Lock, Rejection, as_dict, edit_range as _locks_edit_r
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 AUDIT = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / ".codeling-audit.jsonl"
 CAP = 2000  # chars per tool result
+PER_FILE = 5  # grep hits shown per file
 SKIP = {".git", ".venv", "__pycache__", "node_modules"}
 mcp = MCPServer("codeling")
 
@@ -116,10 +117,10 @@ def read_range(path: str, start: int, end: int, text: str = "") -> str:
 
 @tool
 def grep(pattern: str, path: str = ".", cursor: int = 0) -> str:
-    """Regex search in Python files (ripgrep); returns path:line: text. Leave cursor at 0 unless a result gave a next_cursor (a character offset, not a line number)."""
+    """Regex search in the project's text files (ripgrep, skips what .gitignore lists); returns path:line: text. Leave cursor at 0 unless a result gave a next_cursor (a character offset, not a line number)."""
     if not shutil.which("rg"):
         return capped("grep needs ripgrep (rg) installed")
-    rg = Ripgrepy(pattern, str(safe(path))).json().no_ignore().auto_hybrid_regex().glob("*.py")  # hybrid: lookarounds and backreferences fall back to PCRE2
+    rg = Ripgrepy(pattern, str(safe(path))).json().auto_hybrid_regex().max_filesize("1M").max_columns(300)  # hybrid: lookarounds and backreferences fall back to PCRE2; the size and width caps keep minified or generated files out
     for skip in sorted(SKIP):
         rg = rg.glob(f"!{skip}")
     try:
@@ -131,6 +132,9 @@ def grep(pattern: str, path: str = ".", cursor: int = 0) -> str:
 
     def inside(p, n):
         if p not in defs:
+            if p.suffix != ".py":  # only Python has functions and decorators we can name
+                defs[p] = []
+                return ""
             try:
                 defs[p] = [(d.lineno, d.end_lineno, d.name) for d in ast.walk(ast.parse((ROOT / p).read_text())) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
             except (SyntaxError, UnicodeDecodeError):
@@ -139,7 +143,17 @@ def grep(pattern: str, path: str = ".", cursor: int = 0) -> str:
             return f"  [decorates {min(after)[2]}]"
         within = [d for d in defs[p] if d[0] < n <= d[1]]  # d[0] < n: the def line itself already names it
         return f"  [in {min(within, key=lambda d: d[1] - d[0])[2]}]" if within else ""
-    return capped("\n".join(f"{p}:{n}: {t}{inside(p, n)}" for p, n, t in hits), cursor)
+    lines, per_file, files = [], {}, len({p for p, _, _ in hits})
+    for p, n, t in hits:
+        per_file[p] = per_file.get(p, 0) + 1
+        if per_file[p] <= PER_FILE:  # one noisy file must not use up the whole result
+            lines.append(f"{p}:{n}: {t}{inside(p, n)}")
+        elif per_file[p] == PER_FILE + 1:
+            lines.append(f"{p}: ... more matches in this file")
+    out = "\n".join(lines)
+    if len(out) > CAP:  # an overflowing result opens with its size, so the model narrows the search (on every page, so cursor offsets stay consistent)
+        out = f"{len(hits)} matches in {files} files; only the first are shown. Search a more specific pattern or one folder to see the rest.\n" + out
+    return capped(out, cursor)
 
 
 @tool

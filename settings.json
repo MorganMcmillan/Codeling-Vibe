@@ -1,3 +1,7 @@
 {
-  "think": true
+  "think": 1024,
+  "attempts": 2,
+  "model": "/home/morgan/.cache/huggingface/hub/models--ggml-org--SmolLM3-3B-GGUF/snapshots/4965cb60b150737b68a0408c36aeefb65078f894/SmolLM3-Q4_K_M.gguf",
+  "format": "block",
+  "executor": "local"
 }

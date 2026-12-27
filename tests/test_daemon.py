@@ -656,6 +656,7 @@ async def test_plan_mode_greps_writes_a_plan_file_and_never_proposes(tmp_path):
     assert (root / ".codeling/.gitignore").read_text() == "*\n"  # plans never get committed
     assert sorted(model.offered[0]) == ["grep", "read_range", "search_symbols"] and model.caps == [None, None]  # search steps are not cut at 300 tokens
     assert "smaller model will carry it out one place at a time" in model.last[0]["content"]
+    assert "Bad step:" in model.last[0]["content"] and "Good step:" in model.last[0]["content"] and "ONE function, class or constant per step" in model.last[0]["content"]
     assert (root / "contacts.py").read_text() == before and "Plan for contacts.py" in d.notes[-1]
     srv.close()
 

@@ -99,12 +99,12 @@ async def main():
         app = CodelingApp(f"ws://localhost:{srv.sockets[0].getsockname()[1]}", settings_path=settings)
         async with app.run_test(size=(140, 50)) as pilot:
             await pilot.pause(1)
-            await app.send(type="file.get", path="rpg/combat.py")
+            await app.send(type="file.get", path=sys.argv[4] if len(sys.argv) > 4 else "rpg/combat.py")
             for _ in range(100):
                 if app.main.path:
                     break
                 await pilot.pause(0.1)
-            app.main.query_one("#editmode").value = "plan"
+            app.main.query_one("#editmode").value = "plan_codebase"
             await pilot.pause()
             app.main.query_one("#code").focus()
             await pilot.press("enter")

@@ -322,10 +322,18 @@ GREP_AFTER = "\n\nAnswer from these results only. If they do not contain the ans
 GREP_NONE = " found no matches. Call grep again with one identifier, or several guesses at once with |."
 
 
-PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry it out one place at a time, so it must be easy to follow. You cannot see the project, only the lines you are given. "
-               "Your FIRST reply must be a call to the grep tool (a regex for identifiers from the request, several guesses at once with |, names as they appear in code); use read_range on a hit for the lines around it. "
-               "When you know enough, reply with the plan in markdown and nothing else: ## Goal (one or two sentences), ## Where (the files and functions to change, citing path:line), "
-               "## Steps (numbered, one concrete change each, using the real names you found; say exactly what the new code must do, with the numbers, text and order from the request or the tests, not just \"fix X\"), ## Check (how to tell it works). Short snippets only, never the full code." + LINES_FROM_ONE)
+PLAN_SYSTEM = ("You plan a code change; another, smaller model will carry it out one place at a time. That model cannot see the project, cannot guess, and does exactly what a step says and nothing else, so each step must be complete on its own. "
+               "You cannot see the project either, only the lines you are given. Your FIRST reply must be a call to the grep tool (a regex for identifiers from the request, several guesses at once with |, names as they appear in code); "
+               "then use read_range on every function you will change, and on the tests if the request names any. "
+               "When you know enough, reply with the plan in markdown and nothing else, with these sections. "
+               "## Goal: one or two sentences. "
+               "## Where: one line per file, `path`: then every function, class or module constant that changes or is added, each in backticks and spelled exactly as in the code. "
+               "## Steps: numbered, ONE function, class or constant per step (a new helper is its own step, and comes before the steps that call it). Each step puts the name in backticks and says exactly what it must do: what it takes, what it returns, "
+               "the exact SQL, formulas, messages and keys, and what it keeps from the old code (the signature, the return type). Use the real names and values you read. "
+               "Never write only 'implement X using Y' or 'fix X': the small model cannot work out the rest. Short snippets (a SQL statement, a formula) are good; never a whole function. "
+               "## Check: each test or command with its exact expected result. "
+               "Example, from another project. Bad step: 'Implement `load_items` using SQLite.' Good step: '`load_items()` (keep the signature): open `sqlite3.connect(DB)`, run `CREATE TABLE IF NOT EXISTS items (name TEXT PRIMARY KEY, qty INTEGER)`, "
+               "then `SELECT name, qty FROM items` and return a list of dicts with keys name and qty, one per row, or [] when there are none. Close the connection before returning.'" + LINES_FROM_ONE)
 
 
 LOCATE_SYSTEM = ("You turn a plan into steps for a smaller model that makes ONE edit per step, in order. You cannot see the project. "
@@ -334,7 +342,7 @@ LOCATE_SYSTEM = ("You turn a plan into steps for a smaller model that makes ONE 
                  "or \"line\": one existing line copied exactly, \"task\": what to do, \"tests\": optional, the names of the tests that must pass after this step (a shared prefix like test_gain_xp is fine)}. "
                  "replace and delete need a symbol or a line: the whole function or class (or that one line) is what the edit may change. To change code inside a function, replace the whole function; to add a method, replace the method it should follow and ask for both. "
                  "insert adds a NEW top-level definition after the symbol (or at the end of the file when there is no symbol or line). create makes a new empty file (give it an extension) and writes its task into it; later steps may then use that file. "
-                 "If tests are named, read them (grep, then read_range) and write the exact rule they check into each task as numbered steps of pseudo-code (the formulas, the order of updates, the exact wording of messages), because the smaller model cannot work it out from the tests. Write one step for EVERY function or class the plan says to change; none may be left out. Every task must stand alone: use the real names you found, say exactly what the code must do (the rules and values from the plan), and change one place only. Fewer, larger steps are better than many tiny ones." + LINES_FROM_ONE)
+                 "If tests are named, read them (grep, then read_range) and write the exact rule they check into each task as numbered steps of pseudo-code (the formulas, the order of updates, the exact wording of messages), because the smaller model cannot work it out from the tests. Write one step for EVERY function or class the plan says to change; none may be left out. Copy each step's full text from the plan into its task, with every name, value and SQL statement; never shorten it to a summary. Every task must stand alone: use the real names you found, say exactly what the code must do (the rules and values from the plan), and change one place only. Fewer, larger steps are better than many tiny ones." + LINES_FROM_ONE)
 
 
 SPEC_SYSTEM = ("You help a much smaller model write one function. The current body is wrong and is not shown. From the signature, the tests and the task, work out by hand what the tests require: "

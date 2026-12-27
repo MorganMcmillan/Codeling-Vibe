@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -65,11 +66,17 @@ async def test_grep_uses_ripgrep_semantics_we_rely_on(tmp_path):
     (proj / "notes.txt").write_text("def save in a text file\n")
     (proj / ".venv" / "v.py").write_text("def save_venv():\n    pass\n")
     (proj / "node_modules" / "n.py").write_text("def save_node():\n    pass\n")
+    (proj / "App.java").write_text("void save() {}\n")
+    (proj / "gen").mkdir()
+    (proj / "gen" / "g.py").write_text("def save_gen():\n    pass\n")
+    (proj / ".gitignore").write_text("gen/\n")
+    (proj / ".git").mkdir()  # ripgrep reads .gitignore only inside a git repository
     params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(proj), str(tmp_path / "audit.jsonl")])
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
         text = (await call(s, "grep", pattern="def save"))["text"]
-        assert text.split("\n") == ["a.py:1: def save_all():", "b.py:1: def save(x):", "pkg/c.py:1: def save_c():"]  # python files only, skipped folders left out, sorted
+        assert text.split("\n") == ["a.py:1: def save_all():", "b.py:1: def save(x):", "notes.txt:1: def save in a text file", "pkg/c.py:1: def save_c():"]  # any text file, skipped folders and .gitignore entries left out, sorted
+        assert (await call(s, "grep", pattern="void save"))["text"] == "App.java:1: void save() {}"  # not just Python: a Java project is searchable
         assert (await call(s, "grep", pattern="def save", path="pkg"))["text"] == "pkg/c.py:1: def save_c():"  # the path argument narrows the search
         assert "b.py:1" in (await call(s, "grep", pattern=r"def (?=save\()"))["text"]  # lookahead: Python-style regex still works
         assert "grep failed" in (await call(s, "grep", pattern="def (unclosed"))["text"]  # a bad regex is a message, not a crash
@@ -77,7 +84,8 @@ async def test_grep_uses_ripgrep_semantics_we_rely_on(tmp_path):
 
 
 async def test_grep_cursor_pages_a_long_result(tmp_path):
-    (tmp_path / "a.py").write_text("".join(f"x{i} = 1  # {'y' * 60}\n" for i in range(100)))
+    for i in range(100):
+        (tmp_path / f"m{i:03d}.py").write_text(f"x{i} = 1  # {'y' * 60}\n")
     params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(tmp_path), str(tmp_path / "audit.jsonl")])
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
@@ -100,3 +108,20 @@ async def test_grep_on_a_decorator_says_what_it_decorates(tmp_path):
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
         assert (await call(s, "grep", pattern="^@"))["text"] == "a.py:5: @tool  [decorates exposed]"
+
+
+async def test_grep_limits_hits_per_file_and_says_when_a_result_overflows(tmp_path):
+    (tmp_path / "noisy.txt").write_text("".join(f"zebra {i}\n" for i in range(50)))
+    (tmp_path / "quiet.txt").write_text("zebra once\n")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codeling.mcp_server", str(tmp_path), str(tmp_path / "audit.jsonl")])
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        out = (await call(s, "grep", pattern="zebra"))["text"].split("\n")
+        assert out == ["noisy.txt:1: zebra 0", "noisy.txt:2: zebra 1", "noisy.txt:3: zebra 2", "noisy.txt:4: zebra 3", "noisy.txt:5: zebra 4", "noisy.txt: ... more matches in this file", "quiet.txt:1: zebra once"]
+    (tmp_path / "many.txt").write_text("".join(f"zebra {'y' * 60} {i}\n" for i in range(5)))
+    for i in range(40):
+        (tmp_path / f"f{i}.txt").write_text(f"zebra {'y' * 60}\n")
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        first = (await call(s, "grep", pattern="zebra"))["text"]
+        assert re.match(r"\d+ matches in \d+ files; only the first are shown\. Search a more specific", first)
