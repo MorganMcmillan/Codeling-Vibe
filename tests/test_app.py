@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.widgets import Button, Collapsible, Input, OptionList, Static
 
 from codeling.agent import Model
-from codeling.app import Answer, BatchScreen, CodelingApp, EditorScreen, NameScreen, PlanScreen, ProposalScreen, SettingsScreen, Slider
+from codeling.app import Answer, BatchScreen, CodelingApp, EditorScreen, NameScreen, PlanScreen, SettingsScreen, Slider
 from codeling.daemon import Daemon
 
 
@@ -98,6 +98,14 @@ async def prompt(app, pilot, text="docstring"):
     await pilot.press(*text, "enter")
 
 
+def suggested(app):  # a proposed edit is waiting in the editor on screen
+    return bool((p := app.pane()) and p.suggestion)
+
+
+def screen_text(app):
+    return str(app.pane().query_one("#code").render())
+
+
 def read(root):
     return (root / "contacts.py").read_text()
 
@@ -107,7 +115,7 @@ async def test_edit_flow_approve_saves(tmp_path):
         await open_file(app, pilot)
         await highlight_save_contact(app, pilot)
         await prompt(app, pilot)
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await wait(pilot, lambda: suggested(app))
         await pilot.click("#approve")
         await wait(pilot, lambda: '"""Add or update."""' in read(root))
         await wait(pilot, lambda: not app.main.ed.modified)
@@ -191,7 +199,7 @@ async def test_tweak_is_an_editor_and_tweaks_nest(tmp_path):
         await open_file(app, pilot)
         await highlight_save_contact(app, pilot)
         await prompt(app, pilot)
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
+        await wait(pilot, lambda: suggested(app))
         await pilot.click("#tweak_btn")
         await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
         sub = app.screen.query_one("EditorPane")
@@ -203,13 +211,13 @@ async def test_tweak_is_an_editor_and_tweaks_nest(tmp_path):
         await pilot.press("j")
         assert sub.ed.sel() == (16, 16)
         await prompt_in(sub, pilot, "again")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))  # a nested proposal, on top of the editor
+        await wait(pilot, lambda: suggested(app))  # a nested proposal, on top of the editor
         await pilot.click("#approve")  # approving here only changes the tweak view
         await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
         assert '"""Second."""' in sub.ed.lines[16] and not "Second" in read(root)
         await pilot.click("#use")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
-        assert "tweaked" in str(app.screen.query_one("#head").render())
+        await wait(pilot, lambda: suggested(app))
+        assert "tweaked" in str(app.pane().query_one("#head").render())
         await pilot.click("#approve")
         await wait(pilot, lambda: '"""Second."""' in read(root))
         assert "def save_contact(name, phone, email=None): #hi" in read(root)
@@ -226,18 +234,18 @@ async def test_malformed_after_two_failures_can_be_fixed_by_tweak(tmp_path):
         for _ in range(15):
             await pilot.press("down")
         await prompt(app, pilot, "go")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen), secs=30)
+        await wait(pilot, lambda: suggested(app), secs=30)
         assert d.model.n == 2  # two attempts, then the draft is handed over
-        assert app.screen.query_one("#approve", Button).disabled
-        assert "MALFORMED" in str(app.screen.query_one("#warn").render())
+        assert app.pane().query_one("#approve", Button).disabled
+        assert "MALFORMED" in str(app.pane().query_one("#warn").render())
         await pilot.click("#tweak_btn")
         await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
         sub = app.screen.query_one("EditorPane")
         await pilot.press("c", *"def save_contact(name):", "escape")  # c replaces the line, then type the fix
         assert sub.ed.lines[15] == "def save_contact(name):"
         await pilot.click("#use")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
-        assert not app.screen.query_one("#approve", Button).disabled  # it compiles now, so it can be approved
+        await wait(pilot, lambda: suggested(app))
+        assert not app.pane().query_one("#approve", Button).disabled  # it compiles now, so it can be approved
         await pilot.click("#approve")
         await wait(pilot, lambda: "def save_contact(name):" in read(root))
 
@@ -370,41 +378,67 @@ async def test_log_and_popup_survive_bracket_text(tmp_path):
         app.main.log_line(Text(nasty, style="dim"))
         app.main.log_line(Text("[/] [b] [$x] [red]boom[/red]", style="red"))
         p = {"flagged": True, "shrinks": True, "summary": "contacts.py:1-2 -> 1 line(s) [OUTSIDE HINT]", "start": 1, "end": 2, "new_text": "x = 1\n"}
-        app.push_screen(ProposalScreen(p, "a = 1\nb = 2\n", "contacts.py", "strict", "replace"))
+        app.main.path = "contacts.py"
+        app.main.apply_text("a = 1\nb = 2\n")
+        app.main.suggest(p)
         await pilot.pause(0.5)
         assert any("start='38'" in str(w.render()) for w in app.main.query("#log Static"))
-        assert "[OUTSIDE HINT]" in str(app.screen.query_one("#head").render())
+        assert "[OUTSIDE HINT]" in str(app.pane().query_one("#head").render())
 
 
-async def test_proposal_scrolls_and_has_key_shortcuts(tmp_path):
+async def test_suggestion_is_a_diff_in_the_editor_that_scrolls_and_has_key_shortcuts(tmp_path):
     big = "".join(f"x{i} = {i}\n" for i in range(200))  # a proposal far taller than the screen
     async with running(tmp_path, Script(big), size=(100, 30)) as (app, pilot, root, d):
         await open_file(app, pilot)
         await prompt(app, pilot, "go")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
-        body, btn = app.screen.query_one("#body"), app.screen.query_one("#approve")
-        assert body.max_scroll_y > 50  # there is a lot to scroll
-        assert btn.region.bottom <= app.screen.size.height and btn.region.height > 0  # and the buttons are still on screen
+        await wait(pilot, lambda: suggested(app))
+        await pilot.pause(0.3)
+        wrap, btn = app.main.query_one("#codewrap"), app.main.query_one("#approve")
+        assert app.focused.id == "code" and len(app.screen_stack) == 1  # no popup
+        assert wrap.max_scroll_y > 50  # the added lines can all be scrolled to
+        assert btn.region.bottom <= app.screen.size.height and btn.region.height > 0  # and the buttons are on screen
+        shown = screen_text(app)
+        assert "1-import json" in shown and "+x199 = 199" in shown and "def save_contact" in shown  # removed line, added lines, and the code around them
+        assert read(root) == open("sample_project/contacts.py").read() and not app.main.ed.modified  # nothing is applied yet
         await pilot.press("pagedown", "down")
-        assert body.scroll_offset.y > 0  # keyboard scrolls the body
-        body.scroll_to(y=0, animate=False)
-        body.scroll_down(animate=False)  # wheel
         await pilot.pause(0.2)
-        assert body.scroll_offset.y > 0
+        assert app.main.ed.row > 0 and suggested(app)  # you can look around
+        text = app.main.ed.text()
+        await pilot.press("d", "i", "x", "ctrl+s")  # but not change anything under the suggestion
+        assert app.main.ed.text() == text and app.main.ed.mode == "normal" and suggested(app)
         await pilot.press("space")  # space = tweak
         await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
         await pilot.click("#cancel")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
-        await pilot.press("enter")  # enter = approve
+        await wait(pilot, lambda: not isinstance(app.screen, EditorScreen))
+        assert suggested(app)
+        await pilot.press("tab")  # tab = accept
         await wait(pilot, lambda: "x199 = 199" in read(root))
     async with running(tmp_path / "b", Script("x = 1\n"), size=(100, 30)) as (app, pilot, root, d):
         await open_file(app, pilot)
         await prompt(app, pilot, "go")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen))
-        await pilot.press("escape")  # esc = deny
-        await wait(pilot, lambda: not isinstance(app.screen, ProposalScreen))
+        await wait(pilot, lambda: suggested(app))
+        await pilot.press("escape")  # esc = reject
+        assert not suggested(app) and "+x = 1" not in screen_text(app) and not app.main.query_one("#suggest").display
         assert read(root) == open("sample_project/contacts.py").read()
         assert any("denied" in str(w.render()) for w in app.main.query("#log Static"))
+
+
+async def test_while_a_suggestion_waits_nothing_can_move_the_text_under_it(tmp_path):
+    async with running(tmp_path, Script("x = 1\n")) as (app, pilot, root, d):
+        (root / "other.py").write_text("y = 2\n")
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await wait(pilot, lambda: suggested(app))
+        await app.open_path("other.py")
+        app.goto_ref("other.py", 1)
+        app.main.toggle_batch()
+        app.main.query_one("#prompt").focus()  # Enter would accept, so go to the prompt box directly
+        await pilot.press(*"again", "enter")
+        await pilot.pause(0.5)
+        assert app.main.path == "contacts.py" and suggested(app) and app.main.batch is None and d.model.n == 1
+        assert app.focused.value == "again"  # the typed prompt is kept
+        await pilot.press("escape", "tab")  # back to the editor, then accept
+        await wait(pilot, lambda: read(root).startswith("x = 1\n"))
 
 
 async def test_enter_does_not_approve_a_malformed_proposal(tmp_path):
@@ -413,10 +447,10 @@ async def test_enter_does_not_approve_a_malformed_proposal(tmp_path):
         for _ in range(15):
             await pilot.press("down")
         await prompt(app, pilot, "go")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen), secs=30)
-        await pilot.press("enter")
+        await wait(pilot, lambda: suggested(app), secs=30)
+        await pilot.press("enter", "tab")
         await pilot.pause(0.3)
-        assert isinstance(app.screen, ProposalScreen) and read(root) == open("sample_project/contacts.py").read()
+        assert suggested(app) and read(root) == open("sample_project/contacts.py").read()
 
 
 async def test_tui_closes_its_socket_when_it_exits(tmp_path, caplog):
@@ -570,7 +604,7 @@ async def test_ask_mode_answers_in_the_log_and_never_proposes(tmp_path):
         await prompt(app, pilot, "what does this do?")
         await wait(pilot, lambda: app.main.busy_since is None and m.user)
         assert m.tools == [] and "Question: what does this do?" in m.user and "def load_contacts" in m.user  # no tools: it cannot edit
-        assert not isinstance(app.screen, ProposalScreen)
+        assert not suggested(app)
         assert any("It loads the contacts" in str(w.render()) for w in app.main.query("#log Static"))
         assert read(root).startswith("import json")  # nothing changed
 
@@ -684,7 +718,7 @@ async def plan_and_approve(app, pilot, agent):
 
 
 def on_step(app, n, total=3):
-    return lambda: isinstance(app.screen, ProposalScreen) and not isinstance(app.screen, PlanScreen) and app.screen.label == f"Step {n}/{total}"
+    return lambda: suggested(app) and app.main.suggestion.label == f"Step {n}/{total}" and len(app.screen_stack) == 1
 
 
 async def test_agentic_run_goes_through_the_steps_deny_skips_one_and_a_new_file_is_made(tmp_path):
@@ -693,7 +727,7 @@ async def test_agentic_run_goes_through_the_steps_deny_skips_one_and_a_new_file_
         await plan_and_approve(app, pilot, agent)
         await wait(pilot, on_step(app, 1))
         assert app.main.ed.sel() == (15, 25) and app.query_one("#editmode").value == "replace"  # all of save_contact is highlighted
-        assert [b.label for b in app.screen.query(Button)][-1] == "Stop run (S)" and "Deny: skip step" in str(app.screen.query_one("#deny").label)
+        assert app.main.query_one("#stoprun").display and "Skip step" in str(app.main.query_one("#deny").label)
         await pilot.press("enter")
         await wait(pilot, on_step(app, 2))
         assert "# validated" in read(root) and app.query_one("#editmode").value == "insert"
@@ -716,7 +750,7 @@ async def test_stop_ends_the_run_and_lists_what_was_not_done(tmp_path):
         await wait(pilot, on_step(app, 1))
         before = agent.calls
         await pilot.press("s")
-        await wait(pilot, lambda: not app.main.job and not isinstance(app.screen, ProposalScreen))
+        await wait(pilot, lambda: not app.main.job and not suggested(app))
         await pilot.pause(0.5)
         assert agent.calls == before and not (root / "notes.py").exists() and "# validated" not in read(root)  # no later step was sent
         log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
@@ -741,7 +775,7 @@ async def test_an_anchor_that_does_not_resolve_when_its_step_runs_is_skipped_and
         await prompt(app, pilot, "plan it")
         await wait(pilot, lambda: isinstance(app.screen, PlanScreen))
         await pilot.press("enter")
-        await wait(pilot, lambda: isinstance(app.screen, ProposalScreen) and app.screen.label == "Step 1/2")  # notes.py was checked only for existing later: foo is not there yet
+        await wait(pilot, lambda: suggested(app) and app.main.suggestion.label == "Step 1/2")  # notes.py was checked only for existing later: foo is not there yet
         await pilot.press("enter")
         await wait(pilot, lambda: not app.main.job)
         log = " ".join(str(w.render()) for w in app.main.query("#log Static"))
@@ -925,15 +959,17 @@ async def test_phone_running_model_can_be_stopped_by_tapping(tmp_path):
         await wait(pilot, lambda: app.main.busy_since is None)
 
 
-async def test_phone_proposal_shows_every_button(tmp_path):
+async def test_phone_suggestion_shows_every_button(tmp_path):
     async with running(tmp_path, Rec(), size=PHONE) as (app, pilot, root, d):
-        got = []
-        app.push_screen(ProposalScreen({"start": 1, "end": 1, "new_text": "x = 1\n" * 60, "summary": "s"}, "y = 1\n", "a.py", "strict", "replace", "Step 2/5"), got.append)
+        app.main.path = "a.py"
+        app.main.apply_text("y = 1\n")
+        app.main.job = dict(steps=[{}, {}, {}, {}, {}], i=1, wait=None, opened=None)
+        app.main.suggest({"start": 1, "end": 1, "new_text": "x = 1\n" * 60, "summary": "s"})
+        app.main.job = None
         await pilot.pause(0.3)
         assert on_screen(app, "#approve", "#tweak_btn", "#deny", "#stoprun")
         await pilot.click("#deny")
-        await wait(pilot, lambda: got)
-        assert got[0][0] == "deny"
+        assert not suggested(app)
 
 
 async def test_phone_popups_work_without_keys(tmp_path):

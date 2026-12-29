@@ -1,7 +1,8 @@
 """Textual TUI frontend (stands in for the phone app). Talks only to the daemon over a websocket.
 The editor is Vim-flavoured: highlighted lines act as a visual-line selection (see codeling/vim.py).
 Keys (normal mode): arrows/hjkl/w/e move, shift+arrows or v highlight, d delete, c change, y yank, p/P paste, i/I/a/A insert,
-Enter jumps to the prompt (Esc comes back), F2 strict/highlight, F5 edit mode, Ctrl+S save, Ctrl+O open a file, F6 stop the model, F9 new session, F10 copy the model's output, F8 force output (cut thinking short), F3 audit, F7 or Ctrl+, settings."""
+Enter jumps to the prompt (Esc comes back),
+A proposed edit is shown as a diff in the editor: Tab or Enter accepts, Esc rejects, Space tweaks, s stops a run. F2 strict/highlight, F5 edit mode, Ctrl+S save, Ctrl+O open a file, F6 stop the model, F9 new session, F10 copy the model's output, F8 force output (cut thinking short), F3 audit, F7 or Ctrl+, settings."""
 import asyncio
 import difflib
 import json
@@ -37,6 +38,8 @@ SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 GUTTER = 5  # "> 12 " in front of every line
 EXECUTORS = [("Run with: local model", "local")] + [("Run with: " + m["label"].split(" (")[0], m["id"]) for m in CLOUD_MODELS]  # who carries out an approved plan
 EXECUTOR_NAMES = {v: k.removeprefix("Run with: ") for k, v in EXECUTORS}
+REVIEW_KEYS = {"up", "down", "left", "right", "shift+up", "shift+down", "pageup", "pagedown"}  # with a suggestion on screen you can look around ...
+REVIEW_CHARS = set("hjklJKwebgG{}vVyz/?nN")  # ... but nothing that changes the text
 
 
 class HistoryInput(Input):
@@ -97,6 +100,26 @@ class Answer(Static):
         self.notify("Copied the answer." if clip.copy(self.text) else "No system clipboard tool found.")
 
 
+class Suggestion:
+    """A proposed edit that waits in the editor. The buffer is not touched until it is accepted."""
+
+    def __init__(self, p, before, path, label=None):
+        self.p, self.path, self.label = p, path, label  # label: "Step 2/5" in an agentic run, else None
+        self.after = apply_lines(before, p["start"], p["end"], p["new_text"])
+        n = max(1, len(p["new_text"].splitlines()))
+        self.win = (p["start"] - 1, p["start"] + n - 2)  # the proposed lines, 0-based; a tweak can only change these
+        self.tweaked = False
+
+    def error(self):  # a proposal that does not compile can be tweaked but never accepted
+        if not self.path.endswith(".py"):
+            return ""
+        try:
+            compile(self.after, self.path, "exec")
+            return ""
+        except SyntaxError as e:
+            return f"line {e.lineno}: {e.msg}"
+
+
 class Code(Static, can_focus=True):
     """Draws the editor buffer and forwards keys and mouse to its pane."""
     dragging = False
@@ -105,29 +128,50 @@ class Code(Static, can_focus=True):
         super().__init__(**k)
         self.pane = pane
 
-    def colors(self, path, lines):
+    def colors(self, path, lines, slot="_hl"):
         """One styled Text per line for a .py file (Rich's Python highlighter), cached until the text changes; None for anything else."""
         if not (path or "").endswith(".py"):
             return None
         key = "\n".join(lines)
-        if getattr(self, "_hl", (None,))[0] != key:
+        if getattr(self, slot, (None,))[0] != key:
             out = Syntax(key, "python", theme="ansi_dark").highlight(key).split("\n")
             out = (list(out) + [Text()] * len(lines))[: len(lines)]  # the lexer adds or drops trailing newlines; the lines themselves match
-            self._hl = (key, out)
-        return self._hl[1]
+            setattr(self, slot, (key, out))
+        return getattr(self, slot)[1]
+
+    def diff(self):
+        """The screen lines, top to bottom, as (sign, row): " " and "-" are buffer rows, "+" is a row of the suggestion (which exists only on screen)."""
+        ed, sg = self.pane.ed, self.pane.suggestion
+        if not sg:
+            return [(" ", r) for r in range(ed.lo, ed.hi + 1)]
+        out = []
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ed.lines, sg.after.splitlines(), autojunk=False).get_opcodes():
+            out += [(" " if tag == "equal" else "-", r) for r in range(i1, i2) if ed.lo <= r <= ed.hi]
+            if tag != "equal":
+                out += [("+", r) for r in range(j1, j2)]
+        return out
 
     def draw(self, align=None):
         p, ed = self.pane, self.pane.ed
         lo, hi = ed.sel()
         colored = self.colors(p.path, ed.lines)
+        new = p.suggestion.after.splitlines() if p.suggestion else []
+        new_colored = self.colors(p.path, new, "_hl_new") if p.suggestion else None
         t = Text(no_wrap=True, overflow="crop")  # long lines must not fold, or rows stop matching screen lines
-        for r in range(ed.lo, ed.hi + 1):
-            tint = "on #3a3a00" if lo <= r <= hi else ("on #003a3a" if p.lock and p.lock[0] <= r <= p.lock[1] else "")
-            t.append(f"{'>' if r == ed.row else ' '}{r + 1:3} ", style=tint)
-            seg = colored[r].copy() if colored else Text(ed.lines[r])
+        self.rows, last = [], ed.lo  # rows: the buffer row behind each screen line, for the mouse
+        for sign, r in self.diff():
+            if sign == "+":
+                tint, mark, text, color = "on #14421c", "    +", new[r], new_colored
+            else:
+                last = r
+                tint = "on #4d1717" if sign == "-" else "on #3a3a00" if lo <= r <= hi else ("on #003a3a" if p.lock and p.lock[0] <= r <= p.lock[1] else "")
+                mark, text, color = f"{'>' if r == ed.row else ' '}{r + 1:3}{sign}", ed.lines[r], colored
+            self.rows.append(last)
+            t.append(mark, style=tint)
+            seg = color[r].copy() if color else Text(text)
             if tint:
                 seg.stylize(tint)
-            if r == ed.row:  # the character under the cursor is reversed
+            if sign != "+" and r == ed.row:  # the character under the cursor is reversed
                 seg.pad_right(max(0, ed.col + 1 - len(seg)))
                 seg.stylize("reverse", ed.col, ed.col + 1)
             t.append_text(seg)
@@ -135,14 +179,18 @@ class Code(Static, can_focus=True):
         self.update(t)
         self.call_after_refresh(p.scroll_view, align)
 
+    def cursor_line(self):
+        """The screen line the cursor is on; with a suggestion the screen has more lines than the buffer."""
+        return next((y for y, (sign, r) in enumerate(self.diff()) if sign != "+" and r == self.pane.ed.row), 0)
+
     def on_key(self, e):
         if self.pane.key(e.key, e.character if e.is_printable else None):
             e.stop()
             e.prevent_default()
 
     def _at(self, e):
-        ed = self.pane.ed
-        return max(ed.lo, min(ed.hi, ed.lo + e.y)), max(0, e.x - GUTTER)
+        rows = self.rows or [self.pane.ed.lo]
+        return rows[max(0, min(len(rows) - 1, e.y))], max(0, e.x - GUTTER)
 
     def on_mouse_down(self, e):
         self.focus()
@@ -200,6 +248,7 @@ class EditorPane(Vertical):
         self.ed = Editor(text.splitlines(), window, register)
         self.lock = None  # (lo, hi) rows highlighted for the model, shown in teal
         self.live = self.busy_since = self.pending = None
+        self.suggestion = None  # a proposed edit shown as a diff in the editor, waiting to be accepted or rejected
         self.batch = None  # batch mode (main pane only): None = off, else the queued selections [{file, edit, lines (lo, hi) 0-based, first, extra}]
         self.batch_ready = False  # the queue is approved and waits for the one prompt typed in the prompt box
         self.batch_plan = None  # the approved plan text when the selections are for a plan ("Select manually")
@@ -211,6 +260,14 @@ class EditorPane(Vertical):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="codewrap"):
             yield Code(self, id="code")
+        with Vertical(id="suggest"):
+            yield Static(id="head")
+            yield Static(id="warn")
+            with Horizontal(id="buttons"):
+                yield Button("Accept (Tab)", id="approve", variant="success", compact=True)
+                yield Button("Tweak (Space)", id="tweak_btn", variant="warning", compact=True)
+                yield Button("Reject (Esc)", id="deny", variant="error", compact=True)
+                yield Button("Stop run (S)", id="stoprun", compact=True)
         yield Static("", id="vstatus")
         yield Splitter("#log", "y", -1, id="logsplit")
         yield VerticalScroll(id="log")
@@ -227,6 +284,7 @@ class EditorPane(Vertical):
         for b in self.query(Button):
             b.can_focus = False  # keep keys on the editor and the prompt
         self.query_one("#stop").display = self.query_one("#force").display = False
+        self.query_one("#suggest").display = False
         self.query_one("#executor").display = self.edit.startswith("plan")
         self.redraw()
         if not self.main:
@@ -241,11 +299,15 @@ class EditorPane(Vertical):
     def scroll_view(self, align=None, tries=20):
         """Keep the cursor on screen, SCROLLOFF rows from either edge (like Vim); align is t / z / b to put it at the top / middle / bottom."""
         wrap = self.query_one("#codewrap")
-        h, y, top = wrap.size.height, self.ed.row - self.ed.lo, round(wrap.scroll_y)
+        code = self.query_one(Code)
+        h, y, top = wrap.size.height, code.cursor_line(), round(wrap.scroll_y)
         if h <= 0:
             return
         so = min(SCROLLOFF, (h - 1) // 2)
-        if align:
+        changed = [n for n, (sign, _) in enumerate(code.diff()) if sign != " "] if align == "diff" else []
+        if changed:  # a new suggestion: show all of it with some context, or its start when it is taller than the view
+            top = min(max(top, changed[-1] + so + 1 - h), changed[0] - so)
+        elif align in ("t", "z", "b"):
             top = {"t": y, "z": y - h // 2, "b": y - h + 1}[align]
         elif y < top + so:
             top = y - so
@@ -257,7 +319,7 @@ class EditorPane(Vertical):
         elif not left <= x < left + w:
             left = x - w // 2
         wrap.scroll_to(x=left, y=max(0, top), animate=False)  # sideways only matters on a narrow screen, where #code is as wide as its longest line
-        if tries and wrap.virtual_size.height < self.ed.hi - self.ed.lo + 1:  # the layout has not grown to the new text yet, so the scroll was clamped: redo it
+        if tries and wrap.virtual_size.height < len(code.diff()):  # the layout has not grown to the new text yet, so the scroll was clamped: redo it
             self.set_timer(0.02, lambda: self.scroll_view(align, tries - 1))
 
     def redraw(self, align=None):
@@ -272,6 +334,21 @@ class EditorPane(Vertical):
 
     def key(self, key, ch):
         ed = self.ed
+        if self.suggestion:
+            if key in ("tab", "enter"):
+                self.accept()
+                return True
+            if key == "escape":
+                self.decide("deny")
+                return True
+            if key == "space":
+                self.tweak()
+                return True
+            if ch in ("s", "S") and self.suggestion.label:
+                self.decide("stop")
+                return True
+            if key not in REVIEW_KEYS and ch not in REVIEW_CHARS:
+                return ch is not None  # swallow typing; let ctrl and function keys reach their bindings
         if ed.mode == "normal" and key == "enter" and self.batch is not None:  # batch mode: the highlighted lines become a queued edit
             lo, hi = ed.sel()
             self.app.push_screen(BatchScreen(self.path, lo, hi, ed.lines[lo]), lambda res, f=self.path, lo=lo, hi=hi: self.queue(res, f, lo, hi))
@@ -318,9 +395,72 @@ class EditorPane(Vertical):
         self.apply_text(text)
         self.query_one(Code).focus()
 
+    # --- a suggestion: a proposed edit, shown in place ---
+    def suggest(self, p):
+        label = f"Step {self.job['i'] + 1}/{len(self.job['steps'])}" if self.job else None
+        self.suggestion = Suggestion(p, self.ed.text(), self.path, label)
+        self.ed.mode = "normal"  # so Tab, Space and Esc act on the suggestion
+        if not p["start"] - 1 <= self.ed.row <= p["end"] - 1:  # you moved away while the model worked
+            self.ed.set_cursor(max(self.ed.lo, min(self.ed.hi, p["start"] - 1)))
+        self.show_suggestion()
+        self.query_one(Code).focus()
+
+    def show_suggestion(self):
+        """The bar under the editor (what the edit is, warnings, buttons) and the diff itself."""
+        sg = self.suggestion
+        self.query_one("#suggest").display = bool(sg)
+        if sg:
+            p, err = sg.p, sg.error()
+            self.query_one("#head", Static).update(Text.assemble(
+                (f"{sg.label}  ", "bold magenta") if sg.label else "", ("OUTSIDE HINT ", "bold red") if p.get("flagged") else "", (p["summary"], "bold"),
+                (" (tweaked)", "italic") if sg.tweaked else "", (" (no change)", "italic") if sg.after == self.ed.text() else ""))
+            warn = self.query_one("#warn", Static)
+            shrinks = p.get("shrinks") and not sg.tweaked
+            if err:
+                warn.update(Text.assemble(("MALFORMED: ", "bold red"), f"{err}. Accept is disabled until it compiles. Press Tweak to fix it by hand, "
+                                          "or highlight just the broken lines there and ask the model about them."))
+            elif shrinks:
+                warn.update(Text.assemble(("WARNING: ", "bold red"), "this replaces most of the locked lines with far fewer. If you only wanted to ADD code, reject it, "
+                                          "switch the edit mode to INSERT (F5 or the button), and retry with Up + Enter. Or press Tweak to fix the text by hand."))
+            warn.display = bool(err or shrinks)
+            self.query_one("#approve", Button).disabled = bool(err)
+            self.query_one("#deny", Button).label = "Skip step (Esc)" if sg.label else "Reject (Esc)"
+            self.query_one("#stoprun").display = bool(sg.label)
+        self.redraw("diff" if sg else None)
+
+    def reviewing(self):
+        """True, with a reminder, while a suggestion waits: whatever would move the text under it has to wait."""
+        if self.suggestion:
+            self.log_line(Text("Accept (Tab) or reject (Esc) the suggestion first.", style="yellow"))
+        return bool(self.suggestion)
+
+    def accept(self):
+        if self.suggestion.error():
+            self.notify("Malformed: it does not compile yet. Press Space to tweak it first.", severity="warning")
+        else:
+            self.decide("approve")
+
+    def tweak(self):
+        sg = self.suggestion
+
+        def back(res):
+            if res and sg is self.suggestion:
+                sg.after, sg.win = res
+                sg.tweaked = True
+                self.show_suggestion()
+
+        self.app.push_screen(EditorScreen(sg.after, self.path, sg.win, self.mode, self.edit), back)
+
+    def decide(self, action):
+        sg, self.suggestion = self.suggestion, None
+        self.show_suggestion()
+        self.decided((action, sg.after, sg.win), sg.p)
+
     def apply_text(self, text, window=None, lock=None):
         self.ed = Editor(text.splitlines(), window, self.register)
         self.lock = lock
+        self.suggestion = None
+        self.query_one("#suggest").display = False
         if lock and not window:
             self.ed.set_cursor(lock[0])
         if self.main:
@@ -354,6 +494,9 @@ class EditorPane(Vertical):
             e.stop()
         elif e.button.id == "force":
             self.force()
+            e.stop()
+        elif self.suggestion and e.button.id in ("approve", "tweak_btn", "deny", "stoprun"):
+            {"approve": self.accept, "tweak_btn": self.tweak, "deny": lambda: self.decide("deny"), "stoprun": lambda: self.decide("stop")}[e.button.id]()
             e.stop()
 
     # --- log ---
@@ -416,6 +559,8 @@ class EditorPane(Vertical):
             e.input.value = ""
             self.log_line(Text.assemble(("$ ", "bold"), value[1:].strip()))
             return await self.app.send(type="shell", ref=self.ref, cmd=value[1:].strip())
+        if value and self.reviewing():
+            return
         if self.batch_ready and value:  # the one prompt for every queued selection
             if self.run_batch(value):
                 e.input.remember(value)
@@ -475,6 +620,8 @@ class EditorPane(Vertical):
         self.redraw()
 
     def toggle_batch(self):
+        if self.reviewing():
+            return
         if self.batch is None:
             self.start_batch()
         elif not self.batch:
@@ -635,10 +782,9 @@ class EditorPane(Vertical):
         elif t == "plan":
             self.last_output = m["text"]
             ex = self.app.settings["executor"]
-            self.app.push_screen(PlanScreen(m, self.lock, EXECUTOR_NAMES[ex]), lambda res, lock=self.lock, f=m["file"]: self.run_plan(res, lock, ex, f))
+            self.app.push_screen(PlanScreen(m, EXECUTOR_NAMES[ex]), lambda res, lock=self.lock, f=m["file"]: self.run_plan(res, lock, ex, f))
         elif t == "proposal":
-            label = f"Step {self.job['i'] + 1}/{len(self.job['steps'])}" if self.job else None
-            self.app.push_screen(ProposalScreen(m, self.ed.text(), self.path, self.mode, self.edit, label), lambda res, p=m: self.decided(res, p))
+            self.suggest(m)
         elif t == "saved":
             self.disk_hash = m["hash"]
             if self.pending:
@@ -653,9 +799,9 @@ class EditorPane(Vertical):
                 await self.next_step()
 
     def decided(self, res, p):
-        if self.job and res and res[0] == "stop":
+        if self.job and res[0] == "stop":
             return self.end_run("stopped by you")
-        if not res or res[0] != "approve":
+        if res[0] != "approve":
             self.log_line(Text("denied", style="yellow"))
             if self.job:
                 asyncio.create_task(self.skip_step("denied"))
@@ -670,96 +816,6 @@ class EditorPane(Vertical):
             asyncio.create_task(self.app.send(type="file.save", ref=self.ref, path=self.path, text=after, disk_hash=self.disk_hash, source="proposal", summary=p["summary"]))
         else:  # inside a tweak view approving only changes that view's text
             self.apply_text(after, window=win, lock=lock)
-
-
-class ProposalScreen(ModalScreen):
-    """A proposed edit. Tweak opens an editor on the proposed text; what you do there becomes the new proposal. Tweaks nest."""
-
-    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak"), ("s", "stop", "stop the run"), ("m", "manual", "select manually")]
-    manual = False  # a plan popup offers "Select manually"
-
-    def __init__(self, p, before, path, mode, edit, label=None):
-        super().__init__()
-        self.p, self.before, self.path, self.mode, self.edit, self.label = p, before, path, mode, edit, label  # label: "Step 2/5" in an agentic run, else None
-        self.after = apply_lines(before, p["start"], p["end"], p["new_text"])
-        n = max(1, len(p["new_text"].splitlines()))
-        self.win = (p["start"] - 1, p["start"] + n - 2)  # the proposed lines, 0-based; a tweak can only change these
-        self.tweaked = False
-
-    def error(self):  # a proposal that does not compile can be tweaked but never approved
-        if not self.path.endswith(".py"):
-            return ""
-        try:
-            compile(self.after, self.path, "exec")
-            return ""
-        except SyntaxError as e:
-            return f"line {e.lineno}: {e.msg}"
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="modal"):
-            with VerticalScroll(id="body"):  # scrolls (wheel, arrows, PageUp/Down) so a long diff never pushes the buttons away
-                yield Static(id="head")
-                yield Static(id="warn")
-                yield Static(id="diff")
-            with Horizontal(id="buttons"):
-                yield Button("Approve (Enter)", id="approve", variant="success")
-                yield Button("Tweak (Space)", id="tweak_btn", variant="warning")
-                yield Button("Deny (Esc)" if not self.label else "Deny: skip step (Esc)", id="deny", variant="error")
-                if self.label:
-                    yield Button("Stop run (S)", id="stoprun")
-                if self.manual:
-                    yield Button("Select manually (M)", id="manual", variant="primary")
-
-    def on_mount(self):
-        for b in self.query(Button):
-            b.can_focus = False  # a focused button would swallow Enter/Space; the keys are screen bindings
-        self.query_one("#body").focus()
-        self.refresh_view()
-
-    def action_approve(self):
-        if self.error():
-            self.notify("Malformed: it does not compile yet. Press Space to tweak it first.", severity="warning")
-        else:
-            self.dismiss(("approve", self.after, self.win))
-
-    def action_tweak(self):
-        self.app.push_screen(EditorScreen(self.after, self.path, self.win, self.mode, self.edit), self.back_from_tweak)
-
-    def action_deny(self):
-        self.dismiss(("deny", None, None))
-
-    def action_manual(self):  # only on a plan: pick the places by hand (batch mode) instead of letting the planner find them
-        if self.manual:
-            self.dismiss(("manual", self.after, self.win))
-
-    def action_stop(self):  # only in an agentic run: end it here, the rest of the steps are not done
-        if self.label:
-            self.dismiss(("stop", None, None))
-
-    def refresh_view(self):
-        p, err = self.p, self.error()
-        self.query_one("#head", Static).update(Text.assemble(
-            (f"{self.label}  ", "bold magenta") if self.label else "", ("OUTSIDE HINT ", "bold red") if p.get("flagged") else "", (p["summary"], "bold"), (" (tweaked)", "italic") if self.tweaked else ""))
-        warn = self.query_one("#warn", Static)
-        if err:
-            warn.update(Text.assemble(("MALFORMED: ", "bold red"), f"{err}. Approve is disabled until it compiles. Press Tweak to fix it by hand, "
-                                      "or highlight just the broken lines there and ask the model about them."))
-        elif p.get("shrinks") and not self.tweaked:
-            warn.update(Text.assemble(("WARNING: ", "bold red"), "this replaces most of the locked lines with far fewer. If you only wanted to ADD code, press Deny, "
-                                      "switch the edit mode to INSERT (F5 or the button), and retry with Up + Enter. Or press Tweak to fix the text by hand."))
-        warn.display = bool(err or (p.get("shrinks") and not self.tweaked))
-        diff = "".join(difflib.unified_diff(self.before.splitlines(True), self.after.splitlines(True), f"a/{self.path}", f"b/{self.path}"))
-        self.query_one("#diff", Static).update(Syntax(diff or "(no change)", "diff", theme="ansi_dark"))
-        self.query_one("#approve", Button).disabled = bool(err)
-
-    def on_button_pressed(self, e):
-        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny, "stoprun": self.action_stop, "manual": self.action_manual}[e.button.id]()
-
-    def back_from_tweak(self, res):
-        if res:
-            self.after, self.win = res
-            self.tweaked = True
-            self.refresh_view()
 
 
 class BatchScreen(ModalScreen):
@@ -828,17 +884,58 @@ class BatchRunScreen(ModalScreen):
         self.dismiss(None)
 
 
-class PlanScreen(ProposalScreen):
-    """A plan from Plan mode, rendered as markdown. Approve hands it to the executor model; Tweak edits the plan text by hand; Select manually: you pick the places."""
-    manual = True
+class PlanScreen(ModalScreen):
+    """A plan from Plan mode, rendered as markdown. Approve hands it to the executor model; Tweak edits the plan text by hand; Select manually: you pick the places.
+    Dismisses with (action, plan text)."""
 
-    def __init__(self, m, lock, executor):
-        summary = f"Plan ({m['file']}). Approve: the planner finds where each part goes, then {executor} does the steps one at a time. M: pick the places yourself (batch mode)."
-        super().__init__({"start": 1, "end": 0, "new_text": m["text"], "summary": summary}, "", m["file"], "highlight", "replace")  # the real path: Tweak can prompt the model on it
+    BINDINGS = [("escape", "deny", "deny"), ("enter", "approve", "approve"), ("space", "tweak", "tweak"), ("m", "manual", "select manually")]
+
+    def __init__(self, m, executor):
+        super().__init__()
+        self.path, self.text, self.tweaked = m["file"], m["text"], False  # the real path: Tweak can prompt the model on it
+        self.summary = f"Plan ({m['file']}). Approve: the planner finds where each part goes, then {executor} does the steps one at a time. M: pick the places yourself (batch mode)."
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal"):
+            with VerticalScroll(id="body"):  # scrolls (wheel, arrows, PageUp/Down) so a long plan never pushes the buttons away
+                yield Static(id="head")
+                yield Static(id="plan")
+            with Horizontal(id="buttons"):
+                yield Button("Approve (Enter)", id="approve", variant="success")
+                yield Button("Tweak (Space)", id="tweak_btn", variant="warning")
+                yield Button("Deny (Esc)", id="deny", variant="error")
+                yield Button("Select manually (M)", id="manual", variant="primary")
+
+    def on_mount(self):
+        for b in self.query(Button):
+            b.can_focus = False  # a focused button would swallow Enter/Space; the keys are screen bindings
+        self.query_one("#body").focus()
+        self.refresh_view()
 
     def refresh_view(self):
-        super().refresh_view()
-        self.query_one("#diff", Static).update(Markdown(self.after))
+        self.query_one("#head", Static).update(Text.assemble((self.summary, "bold"), (" (tweaked)", "italic") if self.tweaked else ""))
+        self.query_one("#plan", Static).update(Markdown(self.text))
+
+    def action_approve(self):
+        self.dismiss(("approve", self.text))
+
+    def action_deny(self):
+        self.dismiss(("deny", None))
+
+    def action_manual(self):  # pick the places by hand (batch mode) instead of letting the planner find them
+        self.dismiss(("manual", self.text))
+
+    def action_tweak(self):
+        n = max(1, len(self.text.splitlines()))
+        self.app.push_screen(EditorScreen(self.text, self.path, (0, n - 1), "highlight", "replace"), self.back_from_tweak)
+
+    def back_from_tweak(self, res):
+        if res:
+            self.text, self.tweaked = res[0], True
+            self.refresh_view()
+
+    def on_button_pressed(self, e):
+        {"tweak_btn": self.action_tweak, "approve": self.action_approve, "deny": self.action_deny, "manual": self.action_manual}[e.button.id]()
 
 
 class EditorScreen(ModalScreen):
@@ -1068,8 +1165,9 @@ class CodelingApp(App):
     #settings {width: 80; max-width: 100%; height: auto; max-height: 100%; overflow-y: auto; background: $surface; border: thick $accent; padding: 1;}
     #settings Static {margin-bottom: 1;} Slider {height: 2; margin-bottom: 1;} Slider:focus {background: $boost;}
     #modal {width: 95%; height: 95%; background: $surface; border: thick $accent; padding: 1;}
-    #body {height: 1fr;} #buttons {height: 3;} #stoprun {background: purple; color: white;}
-    #diff, #head {height: auto;} #warn {height: auto; margin-bottom: 1;}
+    #body {height: 1fr;} #modal > #buttons {height: 3;} #stoprun {background: purple; color: white;}
+    #plan, #head, #warn {height: auto;}
+    #suggest {height: auto; background: $surface;} #suggest #buttons {height: auto;} #suggest Button {margin-right: 1; min-width: 1;}
     #modal > Static {height: auto;} #modal > EditorPane {height: 1fr;} #tweakbtns {height: 3;} #modal #log {height: auto; max-height: 8;}
     ModalScreen {align: center middle;}
     #tapbar {display: none; height: 1;} #tapbar Button {min-width: 1;}
@@ -1086,6 +1184,7 @@ class CodelingApp(App):
         #modal {width: 100%; height: 100%; border: none; padding: 0;}
         #buttons {layout: grid; grid-size: 2; grid-rows: 1; grid-gutter: 1; height: auto;}
         #buttons Button {width: 100%; height: 1; min-width: 1; border: none;}
+        #suggest Button {margin-right: 0;}
     }
     """
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (80, "-wide")]  # -narrow: a phone over SSH
@@ -1161,6 +1260,8 @@ class CodelingApp(App):
         main = self.main
         if main.path == path:
             return self.show_line(line)
+        if main.reviewing():
+            return
         if main.ed.modified:
             return main.log_line(Text(f"Save {main.path} (Ctrl+S) before opening {path}.", style="yellow"))
         self.pending_line = (path, line)
@@ -1173,6 +1274,8 @@ class CodelingApp(App):
         self.main.scroll_view("z")
 
     async def open_path(self, path):
+        if self.main.reviewing():
+            return
         if self.main.ed.modified:
             self.main.log_line(Text("unsaved changes in the previous file were discarded", style="yellow"))
         await self.send(type="file.get", path=path)
@@ -1188,8 +1291,10 @@ class CodelingApp(App):
         """(state, message) for an agent manager: "working", "blocked" (a proposal or plan waits for the user) or "idle"."""
         if any(p.busy_since is not None for p in self.panes.values()):  # first: the model may be running inside a tweak of a proposal
             return "working", ""
-        if waiting := next((s for s in reversed(self.screen_stack) if isinstance(s, ProposalScreen)), None):
-            return "blocked", "Plan to review" if isinstance(waiting, PlanScreen) else f"Proposed edit to {waiting.path}"
+        if any(isinstance(s, PlanScreen) for s in self.screen_stack):
+            return "blocked", "Plan to review"
+        if waiting := next((p for p in self.panes.values() if p.suggestion), None):
+            return "blocked", f"Proposed edit to {waiting.path}"
         return ("working" if self.main.job else "idle"), ""  # a job with nothing running is between two steps
 
     def report_state(self):
@@ -1319,7 +1424,7 @@ class CodelingApp(App):
             p.log_line(Text("New session: the model no longer sees earlier requests.", style="dim"))
 
     async def action_save(self):
-        if (p := self.pane()) and p.path:
+        if (p := self.pane()) and p.path and not p.reviewing():
             await p.save()
 
     async def action_audit(self):
@@ -1361,6 +1466,8 @@ class CodelingApp(App):
                     self.main.log_line(Text("The daemon is running older code than what is on disk. Restart it "
                                             "(Ctrl+C, then rerun python -m codeling.daemon ...), or new features will silently not work.", style="bold red"))
             elif t == "created":
+                if self.main.reviewing():
+                    continue
                 if self.main.ed.modified:
                     self.main.log_line(Text("unsaved changes in the previous file were discarded", style="yellow"))
                 await self.send(type="file.get", path=m["path"])  # open it

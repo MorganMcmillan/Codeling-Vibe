@@ -11,7 +11,7 @@ import websockets
 from textual.widgets import Static
 
 from codeling.agent import Model
-from codeling.app import CodelingApp, PlanScreen, ProposalScreen
+from codeling.app import CodelingApp, PlanScreen
 from codeling.daemon import Daemon
 
 root, out, request = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3]
@@ -64,14 +64,18 @@ async def supervise(app, pilot):
         for line in log[seen:]:
             note(line)
         seen = len(log)
-        s = app.screen
-        if isinstance(s, ProposalScreen) and s is not shown:
+        s = app.screen if isinstance(app.screen, PlanScreen) else app.main.suggestion
+        if s and s is not shown:
             shown = s
-            kind = "plan" if isinstance(s, PlanScreen) else "step"
+            if isinstance(s, PlanScreen):
+                kind, label, info = "plan", None, {"path": s.path, "summary": s.summary, "proposed": s.text}
+            else:
+                kind, label = "step", s.label
+                info = {"path": s.path, "edit": app.main.edit, "summary": s.p.get("summary"), "proposed": s.p["new_text"],
+                        "range": [s.p["start"], s.p["end"]], "before": app.main.ed.text(), "after": s.after}
             (out / "decision").unlink(missing_ok=True)
-            (out / "pending.json").write_text(json.dumps({"kind": kind, "label": s.label, "path": s.path, "edit": s.edit, "summary": s.p.get("summary"),
-                                                           "proposed": s.p["new_text"], "range": [s.p["start"], s.p["end"]], "before": s.before, "after": s.after}, indent=1, default=str))
-            note(f"== waiting on {kind} {s.label or ''}")
+            (out / "pending.json").write_text(json.dumps({"kind": kind, "label": label, **info}, indent=1, default=str))
+            note(f"== waiting on {kind} {label or ''}")
         if shown is not None and s is shown and (out / "decision").exists():
             d = (out / "decision").read_text().strip()
             (out / "decision").unlink()
@@ -80,7 +84,7 @@ async def supervise(app, pilot):
             if d == "quit":
                 return
             await pilot.press({"approve": "enter", "deny": "escape", "stop": "s"}[d])
-        if shown is not None and not isinstance(app.screen, ProposalScreen):
+        if shown is not None and shown is not app.screen and shown is not app.main.suggestion:
             shown = None
         if app.main.job is None and seen and any(l.startswith("run ") for l in log):
             return
