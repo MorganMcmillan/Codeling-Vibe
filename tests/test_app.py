@@ -193,34 +193,65 @@ async def test_force_output_button_and_key_cut_thinking_short(tmp_path):
         assert [c[0] for c in m.calls] == [1024, False, 1024, False]
 
 
-async def test_tweak_is_an_editor_and_tweaks_nest(tmp_path):
+async def test_tweak_edits_a_scratch_copy_of_the_whole_file(tmp_path):
     first = DEF + DOC("First.") + LOAD
     async with running(tmp_path, Script(first, DOC("Second."))) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        original = app.main.ed.text()
+        await highlight_save_contact(app, pilot)
+        await prompt(app, pilot)
+        await wait(pilot, lambda: suggested(app))
+        await pilot.press("space")
+        pane = app.main
+        assert pane.scratch and not pane.suggestion and len(app.screen_stack) == 1  # same editor, no popup
+        assert '"""First."""' in pane.ed.text() and pane.ed.row == 16 and pane.ed.window == (0, len(pane.ed.lines) - 1)  # the whole file, applied
+        assert "17*" in screen_text(app) and read(root) == open("sample_project/contacts.py").read()
+        await pilot.press("g", "A", "space", "#", "h", "i", "escape")  # outside the proposed lines
+        assert pane.ed.lines[0] == "import json #hi"
+        for _ in range(16):
+            await pilot.press("j")
+        await prompt_in(pane, pilot, "again")
+        await wait(pilot, lambda: suggested(app))  # a suggestion inside the scratch copy
+        await pilot.press("tab")
+        assert pane.scratch and '"""Second."""' in pane.ed.lines[16] and "Second" not in read(root)
+        await app.open_path("contacts_output.py")
+        assert pane.path == "contacts.py" and pane.scratch  # the scratch copy is not thrown away
+        await pilot.press("tab")  # done: review the whole change against the file
+        assert suggested(app) and not pane.scratch and pane.ed.text() == original
+        assert "+import json #hi" in screen_text(app) and "tweaked" in str(pane.query_one("#head").render())
+        await pilot.press("tab")
+        await wait(pilot, lambda: '"""Second."""' in read(root))
+        assert read(root).startswith("import json #hi\n")
+
+
+async def test_discarding_a_tweak_returns_to_the_suggestion_as_it_was(tmp_path):
+    async with running(tmp_path, Script(DEF + DOC("First.") + LOAD)) as (app, pilot, root, d):
         await open_file(app, pilot)
         await highlight_save_contact(app, pilot)
         await prompt(app, pilot)
         await wait(pilot, lambda: suggested(app))
-        await pilot.click("#tweak_btn")
-        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
-        sub = app.screen.query_one("EditorPane")
-        assert sub.ed.window == (15, 17) and sub.ed.row == 15  # limited to the three proposed lines
-        # a hand edit with Vim keys: append a comment to the def line
-        await pilot.press("A", "space", "#", "h", "i", "escape")
-        assert sub.ed.lines[15].endswith(" #hi") and sub.ed.mode == "normal"
-        # a sub-prompt: highlight the docstring line and ask the model about just that
-        await pilot.press("j")
-        assert sub.ed.sel() == (16, 16)
-        await prompt_in(sub, pilot, "again")
-        await wait(pilot, lambda: suggested(app))  # a nested proposal, on top of the editor
-        await pilot.click("#approve")  # approving here only changes the tweak view
-        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
-        assert '"""Second."""' in sub.ed.lines[16] and not "Second" in read(root)
-        await pilot.click("#use")
-        await wait(pilot, lambda: suggested(app))
-        assert "tweaked" in str(app.pane().query_one("#head").render())
-        await pilot.click("#approve")
-        await wait(pilot, lambda: '"""Second."""' in read(root))
-        assert "def save_contact(name, phone, email=None): #hi" in read(root)
+        after = app.main.suggestion.after
+        await pilot.press("space", "g", "d", "q")
+        assert suggested(app) and app.main.suggestion.after == after and not app.main.suggestion.tweaked
+
+
+async def test_a_suggestion_for_a_file_you_left_is_discarded(tmp_path):
+    gate = asyncio.Event()
+
+    class Slow(Script):
+        async def chat(self, *a, **k):
+            await gate.wait()
+            return await super().chat(*a, **k)
+
+    async with running(tmp_path, Slow("x = 1\n")) as (app, pilot, root, d):
+        await open_file(app, pilot)
+        await prompt(app, pilot, "go")
+        await app.open_path("contacts_output.py")
+        await wait(pilot, lambda: app.main.path == "contacts_output.py")
+        gate.set()
+        await wait(pilot, lambda: app.main.busy_since is None)
+        assert not suggested(app)
+        assert "suggestion discarded: it was made for contacts.py" in " ".join(str(w.render()) for w in app.main.query("#log Static"))
 
 
 async def prompt_in(pane, pilot, text):
@@ -239,13 +270,11 @@ async def test_malformed_after_two_failures_can_be_fixed_by_tweak(tmp_path):
         assert app.pane().query_one("#approve", Button).disabled
         assert "MALFORMED" in str(app.pane().query_one("#warn").render())
         await pilot.click("#tweak_btn")
-        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
-        sub = app.screen.query_one("EditorPane")
         await pilot.press("c", *"def save_contact(name):", "escape")  # c replaces the line, then type the fix
-        assert sub.ed.lines[15] == "def save_contact(name):"
-        await pilot.click("#use")
-        await wait(pilot, lambda: suggested(app))
-        assert not app.pane().query_one("#approve", Button).disabled  # it compiles now, so it can be approved
+        assert app.main.ed.lines[15] == "def save_contact(name):"
+        await pilot.click("#approve")  # "Review"
+        await pilot.pause(0.5)  # a button ignores a second click during its press animation
+        assert not app.pane().query_one("#approve", Button).disabled  # it compiles now, so it can be accepted
         await pilot.click("#approve")
         await wait(pilot, lambda: "def save_contact(name):" in read(root))
 
@@ -407,9 +436,7 @@ async def test_suggestion_is_a_diff_in_the_editor_that_scrolls_and_has_key_short
         await pilot.press("d", "i", "x", "ctrl+s")  # but not change anything under the suggestion
         assert app.main.ed.text() == text and app.main.ed.mode == "normal" and suggested(app)
         await pilot.press("space")  # space = tweak
-        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
-        await pilot.click("#cancel")
-        await wait(pilot, lambda: not isinstance(app.screen, EditorScreen))
+        await pilot.press("q")
         assert suggested(app)
         await pilot.press("tab")  # tab = accept
         await wait(pilot, lambda: "x199 = 199" in read(root))

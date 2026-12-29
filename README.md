@@ -33,7 +33,11 @@ Normal mode: arrows/`hjkl` move, `w`/`e`/`b` word motions, `g` first line, `G` l
 ## Proposals and tweaks
 A proposed edit is shown inside the editor, between the code around it: lines to be removed are red with `-`, new lines are green with `+`. Nothing changes until you accept. Tab or Enter accepts, Esc rejects, Space tweaks; the bar under the editor has the same actions as buttons (tappable), the summary and any warning. While a suggestion waits you can move and scroll, but typing, saving, batch mode, a new prompt and opening another file wait until you decide.
 
-Accepting applies the text to the buffer, saves it and commits to `codeling/scratch`. Tweak opens a sub-view: the same editor, limited to the proposed lines, where you can edit by hand or highlight lines and prompt the model; that gives a new suggestion you can accept (into the sub-view), reject or tweak again, as deep as you like. "Use this" hands the result back to the suggestion. If the model fails twice in a row and its last attempt had a syntax error, that attempt is handed to you as MALFORMED: Accept is disabled until it compiles.
+Accepting applies the text to the buffer, saves it and commits to `codeling/scratch`. Tweak turns the same editor into a scratch copy of the whole file with the suggestion applied; lines that differ from the file are marked `*`. Edit anywhere by hand, or highlight lines and prompt the model (accepting that suggestion changes only the scratch copy; Space applies it too). Tab (or Ctrl+S) takes you back to review the whole change as one suggestion; `q` discards the tweak. The file is not touched until you accept that review.
+
+A suggestion is discarded, with a note in the log, if you opened another file or changed the highlighted lines while the model was working. During a multi-step run you cannot open another file.
+
+If the model fails twice in a row and its last attempt had a syntax error, that attempt is handed to you as MALFORMED: Accept is disabled until it compiles.
 
 Plans are still shown in a popup, as a rendered document: Enter approves, Space tweaks, Esc denies.
 

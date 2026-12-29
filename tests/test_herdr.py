@@ -4,7 +4,6 @@ import re
 from textual.drivers.headless_driver import HeadlessDriver
 
 from codeling import herdr
-from codeling.app import EditorScreen
 from tests.test_app import DEF, DOC, LOAD, Hang, Script, highlight_save_contact, open_file, prompt, running, wait
 
 
@@ -57,7 +56,7 @@ async def test_model_running_inside_a_tweak_and_a_run_between_steps_are_working(
         await prompt(app, pilot)
         await wait(pilot, lambda: app.main.suggestion)
         await pilot.click("#tweak_btn")
-        await wait(pilot, lambda: isinstance(app.screen, EditorScreen))
+        assert app.main.scratch
         assert app.agent_state()[0] == "blocked"  # editing the proposal by hand: it still waits for you
         d.model = Hang()
         await pilot.press("enter", "x", "enter")
